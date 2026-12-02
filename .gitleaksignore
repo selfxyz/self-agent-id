@@ -1,0 +1,48 @@
+# gitleaks ignore list: fingerprints (commit:file:rule:line) of findings the secret scan skips.
+# Every entry was reviewed on 2026-12-02: false positives and test fixtures only; real secrets are never listed here.
+# A new finding is not covered by this file; triage it before adding a line.
+
+# false positive: public Ethereum address (mcp/src/tools/identity.test.ts)
+5956f6b1724d1b39cce4b37f44c90746c45d6d83:mcp/src/tools/identity.test.ts:generic-api-key:26
+
+# false positive: Ed25519 public key (app/tests/api/ed25519-challenge-derive.test.ts)
+073b6792312a5dec96243f007c7b61440f881f8d:app/tests/api/ed25519-challenge-derive.test.ts:generic-api-key:24
+
+# false positive: code identifiers (app/app/agents/register/page.tsx, app/app/api/a2a/route.ts, app/app/api/agent/register/route.ts)
+073b6792312a5dec96243f007c7b61440f881f8d:app/app/agents/register/page.tsx:generic-api-key:214
+24fbad67709edec2ddcfc38346723d8cca8dd16b:app/app/api/agent/register/route.ts:generic-api-key:197
+24fbad67709edec2ddcfc38346723d8cca8dd16b:app/app/api/agent/register/route.ts:generic-api-key:322
+c004846dfc73bfbcc0ae31592c65881c1a9dddee:app/app/api/a2a/route.ts:generic-api-key:364
+c004846dfc73bfbcc0ae31592c65881c1a9dddee:app/app/api/agent/register/route.ts:generic-api-key:197
+
+# test fixture or sample: Hardhat/Anvil default account keys (13 files, e.g. mcp/src/config.test.ts)
+1025f5c7b1ab613a5749641b7906dc83b351b7e6:plugin/skills/sign-requests/examples/signed-fetch.md:generic-api-key:402
+5956f6b1724d1b39cce4b37f44c90746c45d6d83:mcp/src/config.test.ts:generic-api-key:9
+5956f6b1724d1b39cce4b37f44c90746c45d6d83:mcp/src/tools/identity.test.ts:generic-api-key:24
+893cc34484af539d2c99db3dd914080d7c8608d0:sdk/src/test/signing.test.ts:generic-api-key:10
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/scripts/generate_test_vectors.ts:generic-api-key:4
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/tests/fixtures/test_vectors.json:generic-api-key:2
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/tests/test_agent.py:generic-api-key:6
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/tests/test_middleware_fastapi.py:generic-api-key:12
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/tests/test_middleware_flask.py:generic-api-key:11
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/tests/test_signing.py:generic-api-key:7
+8aafa50764b6028b811ce1fcab276138c9c05c34:python-sdk/tests/test_verifier.py:generic-api-key:8
+8b43a2e765e66db30e94824197c16f7aab57141b:scripts/local-registry-harness.sh:generic-api-key:5
+a15f2b638baf91e2c75fec41bee425722854494c:typescript-sdk/src/test/verifier.test.ts:generic-api-key:17
+
+# test fixture or sample: RFC 8032 Ed25519 test vectors (6 files, e.g. contracts/test/AgentDemoVerifierEd25519.t.sol)
+08f120a6943db2436dfc1ed7a340ce6339e96152:contracts/test/AgentDemoVerifierEd25519.t.sol:generic-api-key:35
+08f120a6943db2436dfc1ed7a340ce6339e96152:contracts/test/Ed25519E2E.t.sol:generic-api-key:17
+08f120a6943db2436dfc1ed7a340ce6339e96152:contracts/test/Ed25519FullFlow.t.sol:generic-api-key:31
+08f120a6943db2436dfc1ed7a340ce6339e96152:contracts/test/Ed25519Verifier.t.sol:generic-api-key:12
+08f120a6943db2436dfc1ed7a340ce6339e96152:contracts/test/Ed25519Verifier.t.sol:generic-api-key:17
+08f120a6943db2436dfc1ed7a340ce6339e96152:contracts/test/ed25519-sepolia-e2e.mjs:generic-api-key:25
+08f120a6943db2436dfc1ed7a340ce6339e96152:rust-sdk/src/ed25519_agent.rs:generic-api-key:292
+08f120a6943db2436dfc1ed7a340ce6339e96152:rust-sdk/src/ed25519_agent.rs:generic-api-key:313
+08f120a6943db2436dfc1ed7a340ce6339e96152:rust-sdk/src/ed25519_agent.rs:generic-api-key:336
+08f120a6943db2436dfc1ed7a340ce6339e96152:rust-sdk/src/ed25519_agent.rs:generic-api-key:358
+08f120a6943db2436dfc1ed7a340ce6339e96152:rust-sdk/src/ed25519_agent.rs:generic-api-key:400
+
+# test fixture or sample: API docs illustrative values (docs/api-docs.md)
+a4f0229b35da9468bb79d4c598aaec02fa3ec852:docs/api-docs.md:generic-api-key:112
+a4f0229b35da9468bb79d4c598aaec02fa3ec852:docs/api-docs.md:generic-api-key:226
