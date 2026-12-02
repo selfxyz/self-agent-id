@@ -645,7 +645,7 @@ async function commandInit(
     : undefined;
 
   let humanIdentifier = "";
-  let agentAddress = "";
+  let agentAddress: string;
   let userDefinedData: string | undefined;
   let signature: RegistrationSignatureParts | undefined;
   let challengeHash: string | undefined;
