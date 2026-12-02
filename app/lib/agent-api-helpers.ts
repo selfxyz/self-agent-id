@@ -292,10 +292,7 @@ export async function checkAgentOnChain(
 
 /** Which human-in-the-loop flow a session belongs to (drives wording). */
 type SessionFlow =
-  | "registration"
-  | "deregistration"
-  | "refresh"
-  | "identification";
+  "registration" | "deregistration" | "refresh" | "identification";
 
 /** Message shown when a flow reaches "completed". */
 const FLOW_COMPLETE_MESSAGE: Record<SessionFlow, string> = {

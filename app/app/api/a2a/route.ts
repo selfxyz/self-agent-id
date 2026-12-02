@@ -99,11 +99,7 @@ interface Message {
 
 /** A2A task states this server produces. */
 type TaskState =
-  | "working"
-  | "input-required"
-  | "completed"
-  | "canceled"
-  | "failed";
+  "working" | "input-required" | "completed" | "canceled" | "failed";
 
 /** An A2A task: one message/send exchange and its current status. */
 interface Task {
@@ -233,8 +229,7 @@ function extractText(parts: unknown[]): string {
  */
 function extractData(parts: unknown[]): Record<string, unknown> | null {
   const part = parts.find((p) => partKind(p) === "data") as
-    | { data?: unknown }
-    | undefined;
+    { data?: unknown } | undefined;
   const data = part?.data;
   return data && typeof data === "object" && !Array.isArray(data)
     ? (data as Record<string, unknown>)
@@ -245,11 +240,7 @@ function extractData(parts: unknown[]): Record<string, unknown> | null {
 
 /** Intents that act on one existing agent. */
 type AgentIntentType =
-  | "lookup"
-  | "verify"
-  | "deregister"
-  | "check-freshness"
-  | "refresh-proof";
+  "lookup" | "verify" | "deregister" | "check-freshness" | "refresh-proof";
 
 /** A parsed request; "register-ask" means register with no mode chosen. */
 type Intent =
