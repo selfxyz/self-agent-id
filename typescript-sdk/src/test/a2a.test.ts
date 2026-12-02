@@ -13,7 +13,7 @@ const realFetch = globalThis.fetch;
 
 /** Make fetch answer with an SSE body delivered as exactly these text chunks. */
 function mockStream(chunks: string[]): void {
-  globalThis.fetch = (async () => {
+  globalThis.fetch = async () => {
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -24,7 +24,7 @@ function mockStream(chunks: string[]): void {
     return new Response(body, {
       headers: { "Content-Type": "text/event-stream" },
     });
-  }) as typeof fetch;
+  };
 }
 
 /** Collect every event from `sendMessageStream`. */
@@ -64,7 +64,7 @@ describe("A2AClient", () => {
   });
 
   it("tags legacy `type` parts with `kind`", async () => {
-    globalThis.fetch = (async () =>
+    globalThis.fetch = async () =>
       new Response(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -84,7 +84,7 @@ describe("A2AClient", () => {
             },
           },
         }),
-      )) as typeof fetch;
+      );
 
     const client = new A2AClient({ agentUrl: "https://api.test/api/a2a" });
     const task = await client.sendMessage({
@@ -101,7 +101,7 @@ describe("A2AClient", () => {
   });
 
   it("surfaces JSON-RPC errors sent with 4xx statuses", async () => {
-    globalThis.fetch = (async () =>
+    globalThis.fetch = async () =>
       new Response(
         JSON.stringify({
           jsonrpc: "2.0",
@@ -113,7 +113,7 @@ describe("A2AClient", () => {
           },
         }),
         { status: 429 },
-      )) as typeof fetch;
+      );
 
     const client = new A2AClient({ agentUrl: "https://api.test/api/a2a" });
     await assert.rejects(client.getTask("t1"), (err: unknown) => {
@@ -125,11 +125,11 @@ describe("A2AClient", () => {
   });
 
   it("falls back to an HTTP error when the body isn't JSON-RPC", async () => {
-    globalThis.fetch = (async () =>
+    globalThis.fetch = async () =>
       new Response("<html>bad gateway</html>", {
         status: 502,
         statusText: "Bad Gateway",
-      })) as typeof fetch;
+      });
 
     const client = new A2AClient({ agentUrl: "https://api.test/api/a2a" });
     await assert.rejects(client.getTask("t1"), /HTTP 502 Bad Gateway/);

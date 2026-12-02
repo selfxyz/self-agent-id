@@ -185,14 +185,7 @@ export interface AgentExtension {
 export interface ERC8004Service {
   /** Service kind; well-known values listed, any string allowed. */
   name:
-    | "web"
-    | "A2A"
-    | "MCP"
-    | "OASF"
-    | "ENS"
-    | "DID"
-    | "email"
-    | (string & {});
+    "web" | "A2A" | "MCP" | "OASF" | "ENS" | "DID" | "email" | (string & {});
   endpoint: string;
   version?: string;
 }

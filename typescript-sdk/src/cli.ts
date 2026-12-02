@@ -1051,7 +1051,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const family = positionals[0] as CliOperation;
+  const family = positionals[0];
   const sub = positionals[1];
   if (sub === "init")
     return family === "register"
