@@ -33,6 +33,9 @@
   "overrides": {
     "postcss": "^8.5.31",
     "hono": "4.13.18",
-    "ip-address": "10.7.4"
+    "ip-address": "10.7.4",
+    "ethers": {
+      "ws": "8.23.1"
+    }
   }
 }
