@@ -52,7 +52,16 @@ export interface VerifierConfig {
    * (default: 30 s). Timestamps further in the future are rejected.
    */
   maxClockSkewMs?: number;
-  /** TTL for on-chain status cache (default: 1 min) */
+  /**
+   * TTL in milliseconds for the on-chain status cache (default: 10 s).
+   *
+   * A cached status (registration, proof freshness, sybil count, proof
+   * provider) is reused until it expires, so an agent that is deregistered or
+   * whose proof is revoked can still be accepted for up to this long. Shorter
+   * values pick up registry changes sooner but make more RPC calls; `0`
+   * disables caching so every `verify()` reads the registry. Must be a finite,
+   * non-negative number; anything else throws a `RangeError`.
+   */
   cacheTtlMs?: number;
   /** Max agents allowed per human (default: 1 = sybil resistant). Set to 0 to disable. */
   maxAgentsPerHuman?: number;
@@ -157,6 +166,7 @@ export interface VerifierFromConfig {
   maxAgeMs?: number;
   /** Allowed future clock skew (see `VerifierConfig.maxClockSkewMs`) */
   maxClockSkewMs?: number;
+  /** On-chain status cache TTL in ms (default 10 s; 0 disables). See `VerifierConfig.cacheTtlMs`. */
   cacheTtlMs?: number;
 }
 
@@ -244,6 +254,22 @@ interface ReplayEntry {
   expiresAt: number;
   /** Signer the entry is counted against (see `replaySignerCounts`). */
   signer: string;
+}
+
+/**
+ * Validate an on-chain status cache TTL.
+ *
+ * @param ms - TTL in milliseconds.
+ * @returns The same value when it is a finite, non-negative number.
+ * @throws RangeError if `ms` is negative, NaN or not finite.
+ */
+function assertValidCacheTtl(ms: number): number {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+    throw new RangeError(
+      `cacheTtlMs must be a finite, non-negative number of milliseconds (0 disables caching); received ${String(ms)}`,
+    );
+  }
+  return ms;
 }
 
 // ── Rate limiter: sliding window, keyed by agent address ────────────────────
@@ -494,11 +520,17 @@ export class VerifierBuilder {
   /**
    * Set the on-chain status cache TTL.
    *
-   * @param ms - TTL in milliseconds (default 1 minute).
+   * Cached status is reused until it expires, so a deregistered or revoked
+   * agent can still be accepted for up to `ms`. Shorter values pick up
+   * registry changes sooner but make more RPC calls; `0` disables caching so
+   * every `verify()` reads the registry.
+   *
+   * @param ms - TTL in milliseconds (default 10 seconds; `0` disables).
    * @returns This builder.
+   * @throws RangeError if `ms` is negative, NaN or not finite.
    */
   cacheTtl(ms: number): this {
-    this._cacheTtlMs = ms;
+    this._cacheTtlMs = assertValidCacheTtl(ms);
     return this;
   }
 
@@ -603,7 +635,9 @@ export class SelfAgentVerifier {
     );
     this.maxAgeMs = config.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     this.maxClockSkewMs = config.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
-    this.cacheTtlMs = config.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.cacheTtlMs = assertValidCacheTtl(
+      config.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
+    );
     this.maxAgentsPerHuman = config.maxAgentsPerHuman ?? 1;
     this.requireSelfProvider = config.requireSelfProvider ?? true;
     this.enableReplayProtection = config.enableReplayProtection ?? true;
@@ -1063,7 +1097,8 @@ export class SelfAgentVerifier {
   }
 
   /**
-   * Read on-chain agent status, cached per agent key for `cacheTtlMs`.
+   * Read on-chain agent status, cached per agent key for `cacheTtlMs`
+   * (no cache reads or writes when `cacheTtlMs` is 0).
    * Sybil and provider fields are only fetched when those checks are enabled.
    *
    * @param agentKey - bytes32 agent key.
@@ -1079,7 +1114,7 @@ export class SelfAgentVerifier {
     providerAddress: string;
     proofExpiresAtTimestamp: bigint;
   }> {
-    const cached = this.cache.get(agentKey);
+    const cached = this.cacheTtlMs > 0 ? this.cache.get(agentKey) : undefined;
     if (cached && cached.expiresAt > Date.now()) {
       return {
         isVerified: cached.isVerified,
@@ -1137,16 +1172,18 @@ export class SelfAgentVerifier {
       await Promise.all(promises);
     }
 
-    this.cache.set(agentKey, {
-      isVerified,
-      isProofFresh,
-      agentId,
-      agentCount,
-      nullifier,
-      providerAddress,
-      proofExpiresAtTimestamp,
-      expiresAt: Date.now() + this.cacheTtlMs,
-    });
+    if (this.cacheTtlMs > 0) {
+      this.cache.set(agentKey, {
+        isVerified,
+        isProofFresh,
+        agentId,
+        agentCount,
+        nullifier,
+        providerAddress,
+        proofExpiresAtTimestamp,
+        expiresAt: Date.now() + this.cacheTtlMs,
+      });
+    }
 
     return {
       isVerified,
@@ -1161,13 +1198,17 @@ export class SelfAgentVerifier {
 
   /**
    * Get Self Protocol's own proof provider address from the registry.
-   * Cached for 12x `cacheTtlMs` since it rarely changes.
+   *
+   * Cached for the same `cacheTtlMs` as agent status (not cached when it is
+   * 0): the result decides whether an agent's provider is accepted, so a
+   * provider change on the registry is picked up within the same window.
    *
    * @returns The provider address.
    * @throws If the RPC call fails (callers fail closed).
    */
   private async getSelfProviderAddress(): Promise<string> {
     if (
+      this.cacheTtlMs > 0 &&
       this.selfProviderCache &&
       this.selfProviderCache.expiresAt > Date.now()
     ) {
@@ -1176,10 +1217,12 @@ export class SelfAgentVerifier {
 
     // No try/catch — let RPC errors propagate to fail closed
     const address: string = await this.registry.selfProofProvider();
-    this.selfProviderCache = {
-      address,
-      expiresAt: Date.now() + this.cacheTtlMs * 12,
-    };
+    if (this.cacheTtlMs > 0) {
+      this.selfProviderCache = {
+        address,
+        expiresAt: Date.now() + this.cacheTtlMs,
+      };
+    }
     return address;
   }
 

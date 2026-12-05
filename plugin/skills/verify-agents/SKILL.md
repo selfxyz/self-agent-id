@@ -301,6 +301,8 @@ The verifier executes checks in this order:
 
 Each check short-circuits on failure, returning `{ valid: false, error: "..." }`.
 
+The on-chain reads in steps 5–7 (and the Self provider address) are cached per agent for `cacheTtlMs` / `.cacheTtl(ms)`, default 10 seconds. An agent that is deregistered or whose proof is revoked can still be accepted until its cached status expires. A shorter TTL picks up registry changes sooner but makes more RPC calls; `0` disables caching so every request reads the registry. Negative, NaN or non-finite values throw a `RangeError` when the verifier is built.
+
 ## Contract Addresses for Verification
 
 | Contract               | Mainnet (42220)                              | Testnet (11142220)                           |
