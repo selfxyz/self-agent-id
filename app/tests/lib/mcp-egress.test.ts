@@ -4,6 +4,7 @@
 
 /** Tests for the MCP authenticated-fetch egress policy (lib/mcp/egress). */
 
+import { Buffer } from "node:buffer";
 import type { LookupOptions } from "node:dns";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -324,6 +325,110 @@ describe("validated target pinning", () => {
       await expect(response.text()).rejects.toMatchObject({
         name: "TimeoutError",
       });
+    });
+
+    /**
+     * Start a server that records each request's Content-Length,
+     * Transfer-Encoding and raw body bytes.
+     *
+     * @returns The bound port and the recorded requests.
+     */
+    async function listenRecordingBodies(): Promise<{
+      port: number;
+      seen: Array<{
+        method?: string;
+        contentLength?: string;
+        transferEncoding?: string;
+        body: Buffer;
+      }>;
+    }> {
+      const seen: Array<{
+        method?: string;
+        contentLength?: string;
+        transferEncoding?: string;
+        body: Buffer;
+      }> = [];
+      const port = await listen(
+        createServer((req, res) => {
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            seen.push({
+              method: req.method,
+              contentLength: req.headers["content-length"],
+              transferEncoding: req.headers["transfer-encoding"],
+              body: Buffer.concat(chunks),
+            });
+            res.writeHead(204);
+            res.end();
+          });
+        }),
+      );
+      return { port, seen };
+    }
+
+    // Non-ASCII so the UTF-8 byte length differs from string.length.
+    const BODY = JSON.stringify({ note: "caf\u00e9 \u2713 \u{1f510}" });
+
+    it.each(["DELETE", "POST", "PUT", "PATCH"])(
+      "sends a %s body with a byte-accurate Content-Length",
+      async (method) => {
+        expect(Buffer.byteLength(BODY)).not.toBe(BODY.length);
+        const { port, seen } = await listenRecordingBodies();
+        const headers = { "content-type": "application/json" };
+
+        const response = await fetchValidatedTarget(
+          {
+            url: new URL(`http://rebind.example.com:${port}/item`),
+            host: "rebind.example.com",
+            addresses: [{ address: "127.0.0.1", family: 4 }],
+          },
+          { method, headers, body: BODY },
+        );
+
+        expect(response.status).toBe(204);
+        expect(seen).toHaveLength(1);
+        expect(seen[0].method).toBe(method);
+        expect(seen[0].transferEncoding).toBeUndefined();
+        expect(seen[0].contentLength).toBe(String(Buffer.byteLength(BODY)));
+        expect(seen[0].body.equals(Buffer.from(BODY, "utf8"))).toBe(true);
+        // The caller's headers object is not modified.
+        expect(headers).toEqual({ "content-type": "application/json" });
+      },
+    );
+
+    it("replaces a caller-supplied Content-Length that disagrees with the body", async () => {
+      const { port, seen } = await listenRecordingBodies();
+      const headers = { "Content-Length": String(BODY.length) };
+
+      await fetchValidatedTarget(
+        {
+          url: new URL(`http://rebind.example.com:${port}/item`),
+          host: "rebind.example.com",
+          addresses: [{ address: "127.0.0.1", family: 4 }],
+        },
+        { method: "DELETE", headers, body: BODY },
+      );
+
+      expect(seen[0].contentLength).toBe(String(Buffer.byteLength(BODY)));
+      expect(seen[0].body.toString("utf8")).toBe(BODY);
+      expect(headers).toEqual({ "Content-Length": String(BODY.length) });
+    });
+
+    it("sends Content-Length: 0 for an empty body", async () => {
+      const { port, seen } = await listenRecordingBodies();
+
+      await fetchValidatedTarget(
+        {
+          url: new URL(`http://rebind.example.com:${port}/item`),
+          host: "rebind.example.com",
+          addresses: [{ address: "127.0.0.1", family: 4 }],
+        },
+        { method: "DELETE", headers: {}, body: "" },
+      );
+
+      expect(seen[0].contentLength).toBe("0");
+      expect(seen[0].body).toHaveLength(0);
     });
 
     it("rejects a body on GET like fetch does", async () => {

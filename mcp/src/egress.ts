@@ -13,9 +13,14 @@
  * TLS SNI, certificate verification and the Host header.
  */
 
+import { Buffer } from "node:buffer";
 import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup } from "node:dns/promises";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import {
+  request as httpRequest,
+  type IncomingMessage,
+  type OutgoingHttpHeaders,
+} from "node:http";
 import { request as httpsRequest } from "node:https";
 import { BlockList, isIP, type LookupFunction } from "node:net";
 import { Readable } from "node:stream";
@@ -327,6 +332,35 @@ function abortReason(signal: AbortSignal): Error {
 }
 
 /**
+ * Copy request headers and add explicit body framing.
+ *
+ * `http.request` sends neither Content-Length nor chunked encoding for some
+ * methods (e.g. DELETE), so the server would read an empty body and any
+ * signature over the body would fail to verify. When a body is present, any
+ * caller-supplied Content-Length or Transfer-Encoding is dropped and replaced
+ * by a Content-Length equal to the body's UTF-8 byte length, so the framing
+ * always matches the bytes sent. The caller's object is not modified.
+ *
+ * @param headers - Caller-supplied request headers.
+ * @param body - Request body, if any.
+ * @returns A new headers object.
+ */
+function withBodyFraming(
+  headers: Record<string, string>,
+  body: string | undefined,
+): OutgoingHttpHeaders {
+  if (body === undefined) return { ...headers };
+  const framed: OutgoingHttpHeaders = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (lower === "content-length" || lower === "transfer-encoding") continue;
+    framed[name] = value;
+  }
+  framed["content-length"] = String(Buffer.byteLength(body, "utf8"));
+  return framed;
+}
+
+/**
  * Send one HTTP request to a target returned by
  * {@link validateAuthenticatedFetchUrl}.
  *
@@ -335,7 +369,8 @@ function abortReason(signal: AbortSignal): Error {
  * verification. Redirects are never followed: 3xx responses are returned so
  * the caller can validate the next hop. A fresh connection is used for every
  * call (no pooled sockets). The response body is not decompressed (no
- * Accept-Encoding is sent).
+ * Accept-Encoding is sent). A body is always sent with a Content-Length equal
+ * to its UTF-8 byte length (see {@link withBodyFraming}).
  *
  * @param target - A validated target.
  * @param init - Method, headers, body and abort signal.
@@ -363,7 +398,7 @@ export function fetchValidatedTarget(
       target.url,
       {
         method,
-        headers: init.headers,
+        headers: withBodyFraming(init.headers, init.body),
         agent: false,
         lookup:
           target.addresses.length > 0
