@@ -26,6 +26,8 @@ import {
 const HUMAN = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 const REGISTRY = "0x043DaCac8b0771DD5b444bCC88f2f8BBDBEdd379";
 const CHAIN_ID = 11142220;
+const PINNED_CHALLENGE_V2 =
+  "0xefdab4658b0f17d66215725288ab23faf125753eb48a3e934f6a8edfce2d9393";
 const AGENT_PK =
   "0x59c6995e998f97a5a0044966f094538db5f5f848f8a98f6f53f6df6f7d8f2148";
 
@@ -75,28 +77,131 @@ describe("registration helpers", () => {
     assert.strictEqual(getRegistrationConfigIndex({ ofac: true }), 3);
   });
 
-  it("computes chain+registry-bound challenge hash with nonce", () => {
+  it("computes chain+registry-bound challenge hash with nonce, guardian and config", () => {
+    const guardian = "0x2222222222222222222222222222222222222222";
     const computed = computeRegistrationChallengeHash({
       humanIdentifier: HUMAN,
       chainId: CHAIN_ID,
       registryAddress: REGISTRY,
-      nonce: 0,
+      nonce: 7,
+      guardianAddress: guardian,
+      configIndex: 4,
+      action: "W",
     });
 
     const expected = ethers.keccak256(
       ethers.solidityPacked(
-        ["string", "address", "uint256", "address", "uint256"],
         [
-          "self-agent-id:register:",
+          "string",
+          "address",
+          "uint256",
+          "address",
+          "uint256",
+          "address",
+          "uint8",
+          "uint8",
+        ],
+        [
+          "self-agent-id:register:v2:",
           ethers.getAddress(HUMAN),
           BigInt(CHAIN_ID),
           ethers.getAddress(REGISTRY),
-          0n,
+          7n,
+          guardian,
+          4,
+          0x57, // "W"
         ],
       ),
     );
 
     assert.strictEqual(computed, expected);
+    // Pinned vector, also asserted in contracts/test/SelfAgentRegistry.t.sol
+    // (test_RegistrationChallengeHashMatchesSdkVector).
+    assert.strictEqual(computed, PINNED_CHALLENGE_V2);
+  });
+
+  it("defaults the guardian to the zero address", () => {
+    const base = {
+      humanIdentifier: HUMAN,
+      chainId: CHAIN_ID,
+      registryAddress: REGISTRY,
+      nonce: 0,
+      configIndex: 0,
+      action: "K" as const,
+    };
+    assert.strictEqual(
+      computeRegistrationChallengeHash(base),
+      computeRegistrationChallengeHash({
+        ...base,
+        guardianAddress: ethers.ZeroAddress,
+      }),
+    );
+  });
+
+  it("produces different hashes for different guardians and config indexes", () => {
+    const base = {
+      humanIdentifier: HUMAN,
+      chainId: CHAIN_ID,
+      registryAddress: REGISTRY,
+      nonce: 0,
+      configIndex: 0,
+      action: "W" as const,
+    };
+    const h = computeRegistrationChallengeHash(base);
+    assert.notStrictEqual(
+      h,
+      computeRegistrationChallengeHash({ ...base, guardianAddress: HUMAN }),
+    );
+    assert.notStrictEqual(
+      h,
+      computeRegistrationChallengeHash({ ...base, configIndex: 1 }),
+    );
+  });
+
+  it("produces different hashes for the K and W actions", () => {
+    const base = {
+      humanIdentifier: HUMAN,
+      chainId: CHAIN_ID,
+      registryAddress: REGISTRY,
+      nonce: 0,
+      configIndex: 0,
+    };
+    assert.notStrictEqual(
+      computeRegistrationChallengeHash({ ...base, action: "K" }),
+      computeRegistrationChallengeHash({ ...base, action: "W" }),
+    );
+  });
+
+  it("rejects an unknown action", () => {
+    assert.throws(
+      () =>
+        computeRegistrationChallengeHash({
+          humanIdentifier: HUMAN,
+          chainId: CHAIN_ID,
+          registryAddress: REGISTRY,
+          nonce: 0,
+          configIndex: 0,
+          action: "E" as unknown as "K",
+        }),
+      /Invalid registration action/,
+    );
+  });
+
+  it("rejects out-of-range config indexes", () => {
+    for (const configIndex of [-1, 6, 1.5, NaN]) {
+      assert.throws(
+        () =>
+          computeRegistrationChallengeHash({
+            humanIdentifier: HUMAN,
+            chainId: CHAIN_ID,
+            registryAddress: REGISTRY,
+            nonce: 0,
+            configIndex,
+            action: "K",
+          }),
+        /Invalid config index/,
+      );
+    }
   });
 
   it("produces different hashes for different nonces", () => {
@@ -105,12 +210,16 @@ describe("registration helpers", () => {
       chainId: CHAIN_ID,
       registryAddress: REGISTRY,
       nonce: 0,
+      configIndex: 0,
+      action: "K",
     });
     const hash1 = computeRegistrationChallengeHash({
       humanIdentifier: HUMAN,
       chainId: CHAIN_ID,
       registryAddress: REGISTRY,
       nonce: 1,
+      configIndex: 0,
+      action: "K",
     });
     assert.notStrictEqual(hash0, hash1);
   });
@@ -121,6 +230,8 @@ describe("registration helpers", () => {
       chainId: CHAIN_ID,
       registryAddress: REGISTRY,
       nonce: 0,
+      configIndex: 0,
+      action: "K",
     });
 
     const sig = ethers.Signature.from(signed.signature);
@@ -145,6 +256,8 @@ describe("registration helpers", () => {
       chainId: CHAIN_ID,
       registryAddress: REGISTRY,
       nonce: 0,
+      configIndex: 0,
+      action: "K",
     });
 
     const agentAddr = signed.agentAddress;
@@ -186,6 +299,8 @@ describe("registration helpers", () => {
       chainId: CHAIN_ID,
       registryAddress: REGISTRY,
       nonce: 0,
+      configIndex: 0,
+      action: "K",
     });
 
     const simpleR = buildSimpleRegisterUserDataBinary({ minimumAge: 18 });

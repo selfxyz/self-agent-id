@@ -464,7 +464,8 @@ contract SelfAgentRegistry is
             bytes32 r = _hexStringToBytes32(userData, 42);
             bytes32 s = _hexStringToBytes32(userData, 106);
             uint8 v = _hexStringToUint8(userData, 170);
-            bytes32 agentKey = _verifyAgentSignature(agentAddr, humanAddress, v, r, s);
+            // 'K' has no guardian field; the challenge commits to address(0) in that slot
+            bytes32 agentKey = _verifyAgentSignature(agentAddr, humanAddress, address(0), userData, v, r, s);
             _registerAgent(nullifier, agentKey, humanAddress, output, configId_);
         } else if (actionByte == ACTION_DEREGISTER_ADVANCED) {
             if (userData.length < 42) revert InvalidUserData();
@@ -797,18 +798,17 @@ contract SelfAgentRegistry is
 
     /// @dev Resolve the verification configId from userData (mirrors getConfigId logic)
     function _resolveConfigId(bytes memory userData) internal view returns (bytes32) {
-        SelfAgentRegistryStorage storage $ = _getSelfAgentRegistryStorage();
-        if (userData.length < 2) return $.configIds[0];
+        return _getSelfAgentRegistryStorage().configIds[_resolveConfigIndex(userData)];
+    }
+
+    /// @dev Normalise the config byte at userData[1] to an index 0-5. ASCII '0'-'5' and raw 0x00-0x05
+    ///      map to the same index, so the agent's signed challenge is independent of the encoding used.
+    function _resolveConfigIndex(bytes memory userData) internal pure returns (uint8) {
+        if (userData.length < 2) return 0;
         uint8 raw = uint8(userData[1]);
-        uint8 idx;
-        if (raw >= 0x30 && raw <= 0x35) {
-            idx = raw - 0x30;
-        } else if (raw <= 0x05) {
-            idx = raw;
-        } else {
-            revert InvalidConfigIndex(raw);
-        }
-        return $.configIds[idx];
+        if (raw >= 0x30 && raw <= 0x35) return raw - 0x30;
+        if (raw <= 0x05) return raw;
+        revert InvalidConfigIndex(raw);
     }
 
     /// @notice Mint a new agent NFT and store proof data
@@ -911,7 +911,7 @@ contract SelfAgentRegistry is
         bytes32 r = _hexStringToBytes32(userData, 82);
         bytes32 s = _hexStringToBytes32(userData, 146);
         uint8 v = _hexStringToUint8(userData, 210);
-        bytes32 agentKey = _verifyAgentSignature(agentAddr, humanAddress, v, r, s);
+        bytes32 agentKey = _verifyAgentSignature(agentAddr, humanAddress, guardian, userData, v, r, s);
         _registerAgentWalletFree(nullifier, agentKey, agentAddr, guardian, output, configId_);
     }
 
@@ -925,8 +925,6 @@ contract SelfAgentRegistry is
     ) internal {
         if (userData.length < 554) revert InvalidUserData();
         bytes32 ed25519Pubkey = _hexStringToBytes32(userData, 2);
-        bytes32 sigR = _hexStringToBytes32(userData, 66);
-        bytes32 sigS = _hexStringToBytes32(userData, 130);
         uint256[5] memory extKpub;
         extKpub[0] = uint256(_hexStringToBytes32(userData, 194));
         extKpub[1] = uint256(_hexStringToBytes32(userData, 258));
@@ -935,7 +933,16 @@ contract SelfAgentRegistry is
         extKpub[4] = uint256(_hexStringToBytes32(userData, 450));
         address guardian = _hexStringToAddress(userData, 514);
 
-        bytes32 agentKey = _verifyEd25519Signature(ed25519Pubkey, sigR, sigS, extKpub, humanAddress);
+        // sigR (offset 66) and sigS (offset 130) are parsed inline to stay within the stack limit
+        bytes32 agentKey = _verifyEd25519Signature(
+            ed25519Pubkey,
+            _hexStringToBytes32(userData, 66),
+            _hexStringToBytes32(userData, 130),
+            extKpub,
+            humanAddress,
+            guardian,
+            _resolveConfigIndex(userData)
+        );
         address derivedAddr = Ed25519Verifier.deriveAddress(ed25519Pubkey);
         _registerAgentEd25519(nullifier, agentKey, derivedAddr, guardian, output, configId_);
     }
@@ -1072,10 +1079,18 @@ contract SelfAgentRegistry is
     // Advanced Mode — Signature Verification
     // ====================================================
 
-    /// @dev Verify an ECDSA signature from the agent address, increment nonce, and return the agent key
+    /// @dev Verify an ECDSA signature from the agent address, increment nonce, and return the agent key.
+    ///      The challenge covers the guardian, normalised config index and registration action ('K' or 'W')
+    ///      so that every registration parameter taken from userData is authorised by the agent, and a
+    ///      signature for one mode never verifies for another. The "v2" domain tag keeps these digests
+    ///      disjoint from the earlier format, which is no longer accepted.
+    ///      The action and config index are read from `userData` (callers are the 'K' and 'W' branches, so
+    ///      userData[0] is the dispatched action).
     function _verifyAgentSignature(
         address agentAddress,
         address humanAddress,
+        address guardian,
+        bytes memory userData,
         uint8 v,
         bytes32 r,
         bytes32 s
@@ -1083,11 +1098,14 @@ contract SelfAgentRegistry is
         SelfAgentRegistryStorage storage $ = _getSelfAgentRegistryStorage();
         uint256 nonce = $.agentNonces[agentAddress];
         bytes32 messageHash = keccak256(abi.encodePacked(
-            "self-agent-id:register:",
+            "self-agent-id:register:v2:",
             humanAddress,
             block.chainid,
             address(this),
-            nonce
+            nonce,
+            guardian,
+            _resolveConfigIndex(userData),
+            uint8(userData[0])
         ));
         bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
         address recovered = ECDSA.recover(ethSignedHash, v, r, s);
@@ -1096,24 +1114,32 @@ contract SelfAgentRegistry is
         return bytes32(uint256(uint160(agentAddress)));
     }
 
-    /// @dev Verify an Ed25519 challenge signature from the agent, increment nonce, return agentKey
+    /// @dev Verify an Ed25519 challenge signature from the agent, increment nonce, return agentKey.
+    ///      Like the ECDSA challenge, the preimage covers the guardian, normalised config index and action
+    ///      byte ('E') under a "v2" domain tag; the earlier format is no longer accepted. The action byte is
+    ///      implied by the Ed25519 domain tag but is kept so both preimages share one field layout.
     function _verifyEd25519Signature(
         bytes32 ed25519Pubkey,
         bytes32 sigR,
         bytes32 sigS,
         uint256[5] memory extKpub,
-        address humanAddress
+        address humanAddress,
+        address guardian,
+        uint8 configIndex
     ) internal returns (bytes32 agentKey) {
         SelfAgentRegistryStorage storage $ = _getSelfAgentRegistryStorage();
         uint256 nonce = $.ed25519Nonces[ed25519Pubkey];
 
         // Reconstruct challenge message
         bytes32 messageHash = keccak256(abi.encodePacked(
-            "self-agent-id:register-ed25519:",
+            "self-agent-id:register-ed25519:v2:",
             humanAddress,
             block.chainid,
             address(this),
-            nonce
+            nonce,
+            guardian,
+            configIndex,
+            ACTION_REGISTER_ED25519
         ));
 
         // Verify Ed25519 signature over the challenge hash
