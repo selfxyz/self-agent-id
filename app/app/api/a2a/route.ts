@@ -55,6 +55,7 @@ import {
   type AgentTarget,
 } from "@/lib/agent-read";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isOfacClear } from "@/lib/ofac";
 import { MODES_REQUIRING_HUMAN, normalizeMode } from "@/lib/registration-modes";
 import { decryptSession } from "@/lib/session-token";
 import { POST as registerPOST } from "@/app/api/agent/register/route";
@@ -944,7 +945,7 @@ async function handleLookup(target: AgentTarget): Promise<Reply> {
         `- Verification: ${strength.strengthLabel} (${strength.verificationStrength})`,
         `- Nationality: ${credentials.nationality ?? "Not disclosed"}`,
         `- Age verified: ${credentials.olderThan > 0 ? `${credentials.olderThan}+` : "No"}`,
-        `- OFAC screened: ${credentials.ofac[0] ? "Yes" : "No"}`,
+        `- OFAC screened: ${isOfacClear(credentials.ofac) ? "Yes" : "No"}`,
         `- Registered at block: ${state.registeredAtBlock}`,
         ...(state.proofExpiresAt
           ? [

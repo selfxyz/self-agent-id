@@ -111,7 +111,7 @@ describe("in-process REST calls", () => {
       getAgentCredentials: {
         nationality: "UNAVAILABLE",
         olderThan: 18n,
-        ofac: [true, false, false],
+        ofac: [true, true, true],
       },
     })) {
       registry[name] = vi.fn().mockResolvedValue(value);

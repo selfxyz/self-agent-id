@@ -23,6 +23,7 @@ import {
   validateAgentId,
 } from "@/lib/agent-api-helpers";
 import { deriveEd25519Address } from "@/lib/ed25519";
+import { isOfacClear } from "@/lib/ofac";
 import { checkRateLimit } from "@/lib/rate-limit";
 import {
   typedProvider,
@@ -374,14 +375,14 @@ export async function buildAgentCard(
       trustModel: {
         proofType: strength.strengthLabel,
         sybilResistant: state.hasHumanProof,
-        ofacScreened: creds.ofac[0] === true,
+        ofacScreened: isOfacClear(creds.ofac),
         minimumAgeVerified: creds.olderThan,
       },
       credentials: {
         nationality: creds.nationality,
         issuingState: disclosed(credentials.issuingState),
         olderThan: creds.olderThan,
-        ofacClean: creds.ofac[0] === true,
+        ofacClean: isOfacClear(creds.ofac),
         hasName: credentials.name.some((n) => disclosed(n) !== null),
         hasDateOfBirth: disclosed(credentials.dateOfBirth) !== null,
         hasGender: disclosed(credentials.gender) !== null,

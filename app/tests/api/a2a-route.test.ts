@@ -291,6 +291,35 @@ describe("lookup and verify intents", () => {
     expect(text).toContain("Nationality: Not disclosed");
   });
 
+  it.each([
+    ["passport", [true, true, true], "Yes"],
+    ["EU ID card / Aadhaar / KYC", [false, true, true], "Yes"],
+    ["document-number check only", [true, false, false], "No"],
+  ])("reports OFAC screened for %s flags", async (_label, ofac, expected) => {
+    agentState({
+      getAgentCredentials: {
+        issuingState: "",
+        name: [],
+        idNumber: "",
+        nationality: "",
+        dateOfBirth: "",
+        gender: "",
+        expiryDate: "",
+        olderThan: 0n,
+        ofac,
+      },
+    });
+    const { body } = await send({
+      intent: "lookup",
+      agentId: 5,
+      chainId: 42220,
+    });
+    const text = body
+      .result!.status.message.parts.map((p) => p.text)
+      .join("\n");
+    expect(text).toContain(`OFAC screened: ${expected}`);
+  });
+
   it("treats an expired proof as not verified", async () => {
     agentState({ isProofFresh: false });
     const { body } = await send({

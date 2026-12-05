@@ -51,7 +51,7 @@ function liveAgent(overrides: Record<string, unknown> = {}) {
       gender: "\u0000",
       expiryDate: "UNAVAILABLE",
       olderThan: 18n,
-      ofac: [true, false, false],
+      ofac: [false, true, true],
     },
     getAgentMetadata: "",
     getHumanNullifier: 99n,

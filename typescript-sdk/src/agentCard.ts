@@ -14,6 +14,7 @@ import type {
   TypedRegistryContract,
   TypedProviderContract,
 } from "./contract-types";
+import { isOfacClear } from "./ofac";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -40,6 +41,7 @@ export interface TrustModel {
   proofType: string;
   /** The agent has an on-chain human proof (`hasHumanProof`), i.e. a nullifier-bound human behind it. */
   sybilResistant: boolean;
+  /** Both name-based OFAC checks passed (see `isOfacClear`). */
   ofacScreened: boolean;
   /** Verified minimum age (`olderThan` from chain): 0, 18 or 21. */
   minimumAgeVerified: number;
@@ -51,6 +53,7 @@ export interface CardCredentials {
   /** Issuing state of the identity document. */
   issuingState?: string;
   olderThan?: number;
+  /** Both name-based OFAC checks passed (see `isOfacClear`). */
   ofacClean?: boolean;
   /** The has* flags say a field was disclosed without revealing its value. */
   hasName?: boolean;
@@ -419,8 +422,7 @@ export async function buildAgentCard(
 
   if (credentials) {
     const olderThan = Number(credentials.olderThan ?? 0);
-    const ofac = credentials.ofac ?? [false, false, false];
-    const ofacScreened = ofac[0] === true;
+    const ofacScreened = isOfacClear(credentials.ofac);
 
     trustModel.ofacScreened = ofacScreened;
     trustModel.minimumAgeVerified = olderThan;

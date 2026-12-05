@@ -10,7 +10,7 @@ A production-ready Express server with `SelfAgentVerifier` middleware, protected
 
 ```typescript
 import express, { Request, Response, NextFunction } from "express";
-import { SelfAgentVerifier } from "@selfxyz/agent-sdk";
+import { SelfAgentVerifier, isOfacClear } from "@selfxyz/agent-sdk";
 
 // --- Configuration ---
 
@@ -73,7 +73,7 @@ app.get("/api/profile", (req: Request, res: Response) => {
     address: agent.address,
     nationality: agent.credentials?.nationality,
     olderThan: Number(agent.credentials?.olderThan ?? 0),
-    ofacClear: agent.credentials?.ofac[0], // the flag requireOFAC() checks
+    ofacClear: isOfacClear(agent.credentials?.ofac), // the rule requireOFAC() applies
     agentCount: agent.agentCount.toString(),
   });
 });
@@ -518,7 +518,7 @@ contract MyAgentGatedService {
         ISelfAgentRegistry.AgentCredentials memory creds = registry.getAgentCredentials(agentId);
         if (creds.olderThan < minAge) revert AgeRequirementNotMet(creds.olderThan, minAge);
         if (requireOFACCheck) {
-            if (!creds.ofac[0]) revert OFACCheckFailed(); // same flag as the SDK
+            if (!(creds.ofac[1] && creds.ofac[2])) revert OFACCheckFailed(); // same rule as the SDK
         }
 
         // 4. Sybil check
