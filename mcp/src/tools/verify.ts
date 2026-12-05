@@ -216,8 +216,8 @@ function getVerifier(
   const existing = verifierCache.get(key);
   if (existing) return existing;
 
-  // The SDK replay cache keys on the raw signature string, which has many
-  // encodings per signer; replay is enforced below on the signed content.
+  // Replay is enforced below with this handler's own cache (signer + signed
+  // message hash), which MCP_VERIFY_REQUEST_REPLAY_PROTECTION can switch off.
   const verifier = new SelfAgentVerifier({
     network: policy.network,
     rpcUrl: rpcUrlFor(config, policy.network),

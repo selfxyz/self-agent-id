@@ -305,6 +305,7 @@ const verifier = SelfAgentVerifier.create()
 | `.replayProtection(on?)`           | Replay detection (default on)        |
 | `.includeCredentials()`            | Include credentials in the result    |
 | `.maxAge(ms)`                      | Max timestamp age (default 5 min)    |
+| `.maxClockSkew(ms)`                | Max future skew (default 30 s)       |
 | `.cacheTtl(ms)`                    | On-chain cache TTL (default 1 min)   |
 | `.build()`                         | Construct the verifier               |
 
@@ -434,9 +435,9 @@ const { proofExpiresAt } = await session.waitForCompletion(); // Date | undefine
 The verifier executes checks in this order, short-circuiting on failure:
 
 1. **Header extraction** — Extract the `x-self-agent-*` headers. Missing headers: immediate rejection.
-2. **Timestamp window** — Reject if > 5 minutes old (300,000 ms).
+2. **Timestamp window** — Reject if > 5 minutes old (300,000 ms) or > 30 seconds in the future (`maxClockSkewMs`).
 3. **Signature recovery** — Reconstruct the signed message and recover the signer (ECDSA) or check the Ed25519 signature.
-4. **Replay check** — Reject a signature + timestamp seen before (default on).
+4. **Replay check** — Accept each signer + signed message once (default on). Keyed on the recovered address (or Ed25519 public key) and the message hash, so re-encoding a signature does not create a new request. Only accepted requests stay in the cache; when it is full of unexpired entries, new requests fail with `Replay cache full` (size `replayCacheMaxEntries`, default 10,000, above your peak accepted requests per 5 minutes).
 5. **On-chain proof** — `registry.isVerifiedAgent(agentKey)` (human proof present).
 6. **Freshness** — Reject if `isProofFresh(agentId)` is false.
 7. **Provider check** — `getProofProvider(agentId)` must match Self Protocol (default on).
