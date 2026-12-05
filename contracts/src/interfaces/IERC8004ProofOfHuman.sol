@@ -59,10 +59,20 @@ interface IERC8004ProofOfHuman is IERC8004 {
     // ---- Proof-of-Human Registration ----
 
     /// @notice Register an agent with a human proof from an approved provider
+    /// @dev The agent key holder must consent to being bound to the proven human. providerData layout:
+    ///        [0, 32)            agentKey: the agent's EVM address, left-padded to 32 bytes (upper 96 bits zero)
+    ///        [32, 64)           sigLength: uint256 byte length of the consent signature
+    ///        [64, 64+sigLength) consent signature from the agent address (EOA ECDSA or ERC-1271)
+    ///        [64+sigLength, …)  provider-specific data
+    ///      The consent signature is EIP-712 over HumanProofAgentConsent(agent, nullifier, proofProvider, recipient,
+    ///      nonce) (exact type string: the registry's HUMAN_PROOF_AGENT_CONSENT_TYPEHASH) in the registry's EIP-712
+    ///      domain (which binds chain ID and registry address), where recipient is msg.sender (the NFT recipient) and
+    ///      nonce is the agent's current registry nonce. The full providerData is forwarded unchanged to the
+    ///      provider's verifyHumanProof.
     /// @param agentURI The ERC-8004 registration file URI
     /// @param proofProvider Address of the approved IHumanProofProvider
     /// @param proof The proof payload for the provider to verify
-    /// @param providerData Additional data required by the provider
+    /// @param providerData Agent key, agent consent signature and provider-specific data (layout above)
     /// @return agentId The newly registered agent ID
     function registerWithHumanProof(
         string calldata agentURI,

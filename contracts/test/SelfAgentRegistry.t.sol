@@ -6,6 +6,7 @@ import { Test } from "forge-std/Test.sol";
 import { SelfAgentRegistry } from "../src/SelfAgentRegistry.sol";
 import { SelfHumanProofProvider } from "../src/SelfHumanProofProvider.sol";
 import { MockHumanProofProvider } from "./mocks/MockHumanProofProvider.sol";
+import { MockERC1271Wallet } from "./mocks/MockERC1271Wallet.sol";
 import { ISelfVerificationRoot } from "@selfxyz/contracts/contracts/interfaces/ISelfVerificationRoot.sol";
 import { IIdentityVerificationHubV2 } from "@selfxyz/contracts/contracts/interfaces/IIdentityVerificationHubV2.sol";
 import { IERC8004 } from "../src/interfaces/IERC8004.sol";
@@ -134,6 +135,68 @@ contract SelfAgentRegistryTest is Test {
 
     function _agentKeyFor(address humanAddr) internal pure returns (bytes32) {
         return bytes32(uint256(uint160(humanAddr)));
+    }
+
+    // ====================================================
+    // Helpers — registerWithHumanProof agent consent (EIP-712)
+    //   providerData = | 32B agentKey | 32B sigLength | sig | provider-specific data |
+    // ====================================================
+
+    function _domainSeparatorFor(uint256 chainId, address verifyingContract) internal pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("SelfAgentRegistry"),
+                keccak256("1"),
+                chainId,
+                verifyingContract
+            )
+        );
+    }
+
+    function _consentDigest(
+        bytes32 domainSep,
+        address agent,
+        uint256 nullifier,
+        address provider,
+        address recipient,
+        uint256 nonce
+    )
+        internal
+        view
+        returns (bytes32)
+    {
+        bytes32 structHash = keccak256(
+            abi.encode(registry.HUMAN_PROOF_AGENT_CONSENT_TYPEHASH(), agent, nullifier, provider, recipient, nonce)
+        );
+        return MessageHashUtils.toTypedDataHash(domainSep, structHash);
+    }
+
+    function _signDigest(uint256 privKey, bytes32 digest) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(privKey, digest);
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _packProviderData(bytes32 agentKey, bytes memory sig) internal pure returns (bytes memory) {
+        return abi.encodePacked(agentKey, uint256(sig.length), sig);
+    }
+
+    /// @dev Builds providerData with a valid consent signature from agentPrivKey for (nullifier, mockProvider,
+    ///      recipient) at the agent's current nonce on this registry and chain.
+    function _humanProofData(
+        uint256 agentPrivKey,
+        uint256 nullifier,
+        address recipient
+    )
+        internal
+        view
+        returns (bytes memory)
+    {
+        address agent = vm.addr(agentPrivKey);
+        bytes32 digest = _consentDigest(
+            registry.domainSeparator(), agent, nullifier, address(mockProvider), recipient, registry.agentNonces(agent)
+        );
+        return _packProviderData(bytes32(uint256(uint160(agent))), _signDigest(agentPrivKey, digest));
     }
 
     // ====================================================
@@ -415,8 +478,8 @@ contract SelfAgentRegistryTest is Test {
 
     function test_ReRegisterAfterRevokeHumanProof() public {
         // Register via sync path, then revoke
-        bytes32 syncKey = bytes32(uint256(0xbeef));
-        bytes memory providerData = abi.encodePacked(syncKey);
+        bytes32 syncKey = advAgentKey1;
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         mockProvider.setShouldVerify(true);
         mockProvider.setNextNullifier(nullifier1);
@@ -429,7 +492,8 @@ contract SelfAgentRegistryTest is Test {
         assertFalse(registry.isVerifiedAgent(syncKey));
         assertEq(registry.getAgentId(syncKey), 0); // mapping cleared
 
-        // Re-register — should succeed
+        // Re-register — should succeed with a fresh consent signature (nonce advanced)
+        providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
         vm.prank(human1);
         uint256 secondId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
         assertTrue(registry.isVerifiedAgent(syncKey));
@@ -460,7 +524,7 @@ contract SelfAgentRegistryTest is Test {
         mockProvider.setNextNullifier(nullifier1);
 
         bytes memory proof = "mock-proof";
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         vm.prank(human1);
         uint256 agentId = registry.registerWithHumanProof("", address(mockProvider), proof, providerData);
@@ -470,6 +534,7 @@ contract SelfAgentRegistryTest is Test {
         assertEq(registry.getHumanNullifier(agentId), nullifier1);
         assertEq(registry.getProofProvider(agentId), address(mockProvider));
         assertEq(registry.ownerOf(agentId), human1, "NFT minted to msg.sender in sync path");
+        assertEq(registry.getAgentId(advAgentKey1), agentId, "agent key bound to consenting agent address");
     }
 
     function test_RevertWhen_SyncRegister_ProviderNotApproved() public {
@@ -483,7 +548,7 @@ contract SelfAgentRegistryTest is Test {
     function test_RevertWhen_SyncRegister_VerificationFails() public {
         mockProvider.setShouldVerify(false);
 
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         vm.prank(human1);
         vm.expectRevert(SelfAgentRegistry.VerificationFailed.selector);
@@ -500,11 +565,220 @@ contract SelfAgentRegistryTest is Test {
 
     function test_RevertWhen_SyncRegister_SelfProvider() public {
         // Self provider always reverts on verifyHumanProof
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         vm.prank(human1);
         vm.expectRevert(SelfHumanProofProvider.DirectVerificationNotSupported.selector);
         registry.registerWithHumanProof("", address(selfProvider), "", providerData);
+    }
+
+    // ====================================================
+    // Synchronous Path — registerWithHumanProof agent key consent
+    // ====================================================
+
+    function test_HumanProofConsent_DomainSeparatorMatchesRegistry() public view {
+        assertEq(_domainSeparatorFor(block.chainid, address(registry)), registry.domainSeparator());
+    }
+
+    function test_HumanProofConsent_ValidSignatureRegistersAndConsumesNonce() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+        assertEq(registry.agentNonces(advAgentAddr1), 0);
+
+        vm.prank(human1);
+        uint256 agentId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+
+        assertEq(registry.getAgentId(advAgentKey1), agentId);
+        assertTrue(registry.isVerifiedAgent(advAgentKey1));
+        assertEq(registry.ownerOf(agentId), human1);
+        assertEq(registry.agentNonces(advAgentAddr1), 1, "consent nonce consumed");
+    }
+
+    function test_HumanProofConsent_ProviderReceivesFullProviderData() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes memory providerData =
+            abi.encodePacked(_humanProofData(advAgentPrivKey1, nullifier1, human1), "provider-specific");
+
+        vm.prank(human1);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+
+        assertEq(mockProvider.lastData(), providerData);
+    }
+
+    function test_HumanProofConsent_AcceptsERC1271Signature() public {
+        MockERC1271Wallet wallet = new MockERC1271Wallet(advAgentAddr2);
+        bytes32 walletKey = bytes32(uint256(uint160(address(wallet))));
+        mockProvider.setNextNullifier(nullifier1);
+
+        bytes32 digest =
+            _consentDigest(registry.domainSeparator(), address(wallet), nullifier1, address(mockProvider), human1, 0);
+        bytes memory providerData = _packProviderData(walletKey, _signDigest(advAgentPrivKey2, digest));
+
+        vm.prank(human1);
+        uint256 agentId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+
+        assertEq(registry.getAgentId(walletKey), agentId);
+        assertEq(registry.agentNonces(address(wallet)), 1);
+    }
+
+    function test_RevertWhen_HumanProofConsent_SignatureMissing() public {
+        mockProvider.setNextNullifier(nullifier1);
+
+        // agentKey only, no signature length word
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.ProviderDataTooShort.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", abi.encodePacked(advAgentKey1));
+
+        // zero-length signature
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", abi.encodePacked(advAgentKey1, uint256(0)));
+    }
+
+    function test_RevertWhen_HumanProofConsent_SignatureLengthExceedsData() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes memory sig = _signDigest(advAgentPrivKey1, bytes32(uint256(1)));
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.ProviderDataTooShort.selector);
+        registry.registerWithHumanProof(
+            "", address(mockProvider), "", abi.encodePacked(advAgentKey1, uint256(sig.length + 1), sig)
+        );
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.ProviderDataTooShort.selector);
+        registry.registerWithHumanProof(
+            "", address(mockProvider), "", abi.encodePacked(advAgentKey1, type(uint256).max, sig)
+        );
+    }
+
+    function test_RevertWhen_HumanProofConsent_SignatureTruncated() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes memory full = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+        // Re-pack with the first 64 bytes of the 65-byte signature
+        bytes memory sig64 = new bytes(64);
+        for (uint256 i = 0; i < 64; i++) {
+            sig64[i] = full[64 + i];
+        }
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", _packProviderData(advAgentKey1, sig64));
+    }
+
+    function test_RevertWhen_HumanProofConsent_WrongSigner() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes32 digest =
+            _consentDigest(registry.domainSeparator(), advAgentAddr1, nullifier1, address(mockProvider), human1, 0);
+        bytes memory providerData = _packProviderData(advAgentKey1, _signDigest(advAgentPrivKey2, digest));
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_WrongChainId() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes32 otherChainDomain = _domainSeparatorFor(block.chainid + 1, address(registry));
+        bytes32 digest = _consentDigest(otherChainDomain, advAgentAddr1, nullifier1, address(mockProvider), human1, 0);
+        bytes memory providerData = _packProviderData(advAgentKey1, _signDigest(advAgentPrivKey1, digest));
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_WrongRegistry() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes32 otherRegistryDomain = _domainSeparatorFor(block.chainid, makeAddr("other-registry"));
+        bytes32 digest =
+            _consentDigest(otherRegistryDomain, advAgentAddr1, nullifier1, address(mockProvider), human1, 0);
+        bytes memory providerData = _packProviderData(advAgentKey1, _signDigest(advAgentPrivKey1, digest));
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_WrongRecipient() public {
+        mockProvider.setNextNullifier(nullifier1);
+        // Consent names human1 as NFT recipient; submitted by human2
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+
+        vm.prank(human2);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_WrongNullifier() public {
+        // Consent names nullifier1; provider returns nullifier2
+        mockProvider.setNextNullifier(nullifier2);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_WrongProvider() public {
+        MockHumanProofProvider otherProvider = new MockHumanProofProvider();
+        otherProvider.setNextNullifier(nullifier1);
+        vm.prank(owner);
+        registry.addProofProvider(address(otherProvider));
+
+        // Consent names mockProvider; submitted through otherProvider
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(otherProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_NonceReused() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+
+        vm.prank(human1);
+        uint256 agentId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+        vm.prank(human1);
+        registry.revokeHumanProof(agentId, address(mockProvider), "", "");
+
+        // Same consent signature after the nonce was consumed
+        vm.prank(human1);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_NonceConsumedByAdvancedRegistration() public {
+        // Consent signed at nonce 0, then the shared nonce is consumed by an advanced ('K') registration
+        mockProvider.setNextNullifier(nullifier2);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier2, human2);
+
+        _registerViaHubAdvanced(human1, nullifier1, advAgentPrivKey1);
+        assertEq(registry.agentNonces(advAgentAddr1), 1);
+        _deregisterViaHubAdvanced(human1, nullifier1, advAgentAddr1);
+
+        vm.prank(human2);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function test_RevertWhen_HumanProofConsent_AgentKeyNotAddress() public {
+        mockProvider.setNextNullifier(nullifier1);
+        bytes memory valid = _humanProofData(advAgentPrivKey1, nullifier1, human1);
+        bytes32 badKey = advAgentKey1 | bytes32(uint256(1) << 160);
+        bytes memory providerData = abi.encodePacked(badKey, _slice(valid, 32));
+
+        vm.prank(human1);
+        vm.expectRevert(abi.encodeWithSelector(SelfAgentRegistry.AgentKeyNotAddress.selector, badKey));
+        registry.registerWithHumanProof("", address(mockProvider), "", providerData);
+    }
+
+    function _slice(bytes memory data, uint256 start) internal pure returns (bytes memory out) {
+        out = new bytes(data.length - start);
+        for (uint256 i = 0; i < out.length; i++) {
+            out[i] = data[start + i];
+        }
     }
 
     // ====================================================
@@ -514,7 +788,7 @@ contract SelfAgentRegistryTest is Test {
     function test_RevokeHumanProof_Sync() public {
         // Register first
         mockProvider.setNextNullifier(nullifier1);
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
         vm.prank(human1);
         uint256 agentId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
 
@@ -528,7 +802,7 @@ contract SelfAgentRegistryTest is Test {
     function test_RevertWhen_RevokeByDifferentHuman() public {
         // Register with nullifier1
         mockProvider.setNextNullifier(nullifier1);
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
         vm.prank(human1);
         uint256 agentId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
 
@@ -1974,7 +2248,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_registerWithHumanProofStoresURI() public {
         string memory uri = "ipfs://QmTestAgentRegistrationFile";
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         mockProvider.setNextNullifier(nullifier1);
         vm.prank(human1);
@@ -1985,7 +2259,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_registerWithHumanProofEmitsRegisteredEvent() public {
         string memory uri = "ipfs://QmTestAgentRegistrationFile";
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         mockProvider.setNextNullifier(nullifier1);
 
@@ -2004,7 +2278,7 @@ contract SelfAgentRegistryTest is Test {
     function test_agentURIClearedOnRevoke() public {
         // Register with a URI via mock provider
         string memory uri = "ipfs://QmTestAgentRegistrationFile";
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         mockProvider.setNextNullifier(nullifier1);
         vm.prank(human1);
@@ -2069,7 +2343,7 @@ contract SelfAgentRegistryTest is Test {
     function test_setAgentURICanClearURI() public {
         // Register with a URI via mock provider
         string memory initialURI = "ipfs://QmInitialAgentURI";
-        bytes memory providerData = abi.encodePacked(agentKey1);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
         mockProvider.setNextNullifier(nullifier1);
 
         vm.prank(human1);
@@ -2617,8 +2891,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_refreshExpiredProof_ViaRevokeHumanProof() public {
         // Same lifecycle but using the synchronous registerWithHumanProof + revokeHumanProof path
-        bytes32 syncKey = bytes32(uint256(0xbeef));
-        bytes memory providerData = abi.encodePacked(syncKey);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
 
         mockProvider.setShouldVerify(true);
         mockProvider.setNextNullifier(nullifier1);
@@ -2636,6 +2909,7 @@ contract SelfAgentRegistryTest is Test {
 
         mockProvider.setShouldVerify(true);
         mockProvider.setNextNullifier(nullifier1);
+        providerData = _humanProofData(advAgentPrivKey1, nullifier1, human1);
         vm.prank(human1);
         uint256 secondId = registry.registerWithHumanProof("", address(mockProvider), "", providerData);
         assertGt(secondId, firstId, "new agentId should be higher");
@@ -2739,13 +3013,10 @@ contract SelfAgentRegistryTest is Test {
     function test_AgentConfigId_ZeroForExternalProvider() public {
         vm.prank(owner);
         registry.setRequireHumanProof(false);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, mockProvider.nextNullifier(), human1);
         vm.prank(human1);
-        uint256 agentId = registry.registerWithHumanProof(
-            "",
-            address(mockProvider),
-            abi.encode(true, nullifier1),
-            abi.encodePacked(bytes32(uint256(uint160(human1))))
-        );
+        uint256 agentId =
+            registry.registerWithHumanProof("", address(mockProvider), abi.encode(true, nullifier1), providerData);
         assertEq(registry.agentConfigId(agentId), bytes32(0));
     }
 
@@ -2873,13 +3144,10 @@ contract SelfAgentRegistryTest is Test {
     function test_RevertWhen_RefreshNotSupported_ExternalProvider() public {
         vm.prank(owner);
         registry.setRequireHumanProof(false);
+        bytes memory providerData = _humanProofData(advAgentPrivKey1, mockProvider.nextNullifier(), human1);
         vm.prank(human1);
-        uint256 agentId = registry.registerWithHumanProof(
-            "",
-            address(mockProvider),
-            abi.encode(true, nullifier1),
-            abi.encodePacked(bytes32(uint256(uint160(human1))))
-        );
+        uint256 agentId =
+            registry.registerWithHumanProof("", address(mockProvider), abi.encode(true, nullifier1), providerData);
 
         bytes memory refreshUserData = abi.encodePacked(uint8(0x46), uint8(0), agentId);
         bytes memory output = _buildEncodedOutput(human1, nullifier1);

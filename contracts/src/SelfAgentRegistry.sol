@@ -11,6 +11,7 @@ import { SelfStructs } from "@selfxyz/contracts/contracts/libraries/SelfStructs.
 import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import { EIP712Upgradeable } from "@openzeppelin/contracts-upgradeable/utils/cryptography/EIP712Upgradeable.sol";
 import { MessageHashUtils } from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
+import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import { IERC8004 } from "./interfaces/IERC8004.sol";
 import { IERC8004ProofOfHuman } from "./interfaces/IERC8004ProofOfHuman.sol";
 import { IERC165 } from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
@@ -69,6 +70,13 @@ contract SelfAgentRegistry is
     /// @notice EIP-712 typehash for the AgentWalletSet struct (includes nonce for replay protection)
     bytes32 public constant AGENT_WALLET_SET_TYPEHASH = keccak256(
         "AgentWalletSet(uint256 agentId,address newWallet,address owner,uint256 nonce,uint256 deadline)"
+    );
+
+    /// @notice EIP-712 typehash for the agent key holder's consent to registerWithHumanProof.
+    /// @dev Binds the agent address to the human (nullifier), the provider, the NFT recipient (msg.sender) and the
+    ///      agent's current nonce; chain ID and this registry are bound through the EIP-712 domain separator.
+    bytes32 public constant HUMAN_PROOF_AGENT_CONSENT_TYPEHASH = keccak256(
+        "HumanProofAgentConsent(address agent,uint256 nullifier,address proofProvider,address recipient,uint256 nonce)"
     );
 
     /// @dev Action byte for simple registration ('R' = 0x52)
@@ -185,7 +193,8 @@ contract SelfAgentRegistry is
     error ProviderAlreadyApproved(address provider);
     /// @notice Thrown when revoking proof for an agent that has no active human proof
     error AgentHasNoHumanProof(uint256 agentId);
-    /// @notice Thrown when the ECDSA signature in advanced registration does not match the agent address
+    /// @notice Thrown when an agent signature (advanced registration challenge or human-proof consent) is not valid
+    ///         for the agent address
     error InvalidAgentSignature();
     /// @notice Thrown when guardianRevoke is called by an address that is not the agent's guardian
     error NotGuardian(uint256 agentId);
@@ -199,7 +208,7 @@ contract SelfAgentRegistry is
     error InvalidConfigIndex(uint8 raw);
     /// @notice Thrown when a proof provider's verifyHumanProof call returns false
     error VerificationFailed();
-    /// @notice Thrown when providerData is shorter than 32 bytes (missing agentKey)
+    /// @notice Thrown when providerData is too short for the declared layout (agentKey + signature length + signature)
     error ProviderDataTooShort();
     /// @notice Thrown when revokeHumanProof is called with a nullifier that doesn't match the agent's
     error NotSameHuman();
@@ -213,6 +222,8 @@ contract SelfAgentRegistry is
     error InvalidMaxProofAge();
     /// @notice Thrown when metadataKeys and metadataValues arrays have different lengths
     error ArrayLengthMismatch(uint256 keysLength, uint256 valuesLength);
+    /// @notice Thrown when an agentKey that must encode an EVM address has non-zero upper 96 bits
+    error AgentKeyNotAddress(bytes32 agentKey);
 
     // ====================================================
     // Events
@@ -539,6 +550,15 @@ contract SelfAgentRegistry is
     }
 
     /// @inheritdoc IERC8004ProofOfHuman
+    /// @dev providerData layout (all offsets in bytes):
+    ///        [0, 32)            agentKey  = bytes32(uint256(uint160(agentAddress))); upper 96 bits must be zero
+    ///        [32, 64)           sigLength = uint256 length of the consent signature
+    ///        [64, 64+sigLength) consent signature by agentAddress (65-byte ECDSA for EOAs, or ERC-1271 bytes)
+    ///        [64+sigLength, …)  provider-specific data (opaque to the registry)
+    ///      The provider receives the full providerData unchanged. The signature is an EIP-712 signature over
+    ///      HumanProofAgentConsent(agent, nullifier, proofProvider, recipient = msg.sender, nonce = agentNonces[agent])
+    ///      in this registry's domain. agentNonces is shared with the advanced ('K'/'W') challenge flow; every
+    ///      successful agent-key binding consumes one nonce, whichever flow performs it.
     function registerWithHumanProof(
         string calldata agentURI,
         address proofProvider_,
@@ -547,15 +567,27 @@ contract SelfAgentRegistry is
     ) external override returns (uint256) {
         SelfAgentRegistryStorage storage $ = _getSelfAgentRegistryStorage();
         if (!$.approvedProviders[proofProvider_]) revert ProviderNotApproved(proofProvider_);
-        if (providerData.length < 32) revert ProviderDataTooShort();
+        if (providerData.length < 64) revert ProviderDataTooShort();
+
+        bytes32 agentKey;
+        uint256 sigLength;
+        assembly {
+            agentKey := calldataload(providerData.offset)
+            sigLength := calldataload(add(providerData.offset, 32))
+        }
+        // Subtraction cannot underflow (length >= 64); avoids overflow from an oversized sigLength.
+        if (sigLength > providerData.length - 64) revert ProviderDataTooShort();
+        // The key holder must be able to sign, so the key has to be a plain EVM address.
+        if (uint256(agentKey) >> 160 != 0) revert AgentKeyNotAddress(agentKey);
 
         (bool verified, uint256 nullifier) = IHumanProofProvider(proofProvider_).verifyHumanProof(proof, providerData);
         if (!verified) revert VerificationFailed();
 
-        bytes32 agentKey;
-        assembly {
-            agentKey := calldataload(providerData.offset)
-        }
+        // Without this, agentKey would be whatever the caller placed in providerData; require the key holder's
+        // consent to be bound to this human, provider, recipient, chain and registry before minting.
+        _verifyHumanProofConsent(
+            address(uint160(uint256(agentKey))), nullifier, proofProvider_, providerData[64:64 + sigLength]
+        );
 
         string memory uri = agentURI;
         uint256 agentId = _mintAgent(nullifier, agentKey, proofProvider_, msg.sender, uri, bytes32(0), bytes32(0));
@@ -1094,6 +1126,28 @@ contract SelfAgentRegistry is
         if (recovered != agentAddress) revert InvalidAgentSignature();
         $.agentNonces[agentAddress] = nonce + 1;
         return bytes32(uint256(uint160(agentAddress)));
+    }
+
+    /// @dev Verify the agent's EIP-712 consent to registerWithHumanProof (EOA or ERC-1271) and consume its nonce
+    function _verifyHumanProofConsent(
+        address agentAddress,
+        uint256 nullifier,
+        address proofProvider_,
+        bytes calldata signature
+    )
+        internal
+    {
+        SelfAgentRegistryStorage storage $ = _getSelfAgentRegistryStorage();
+        uint256 nonce = $.agentNonces[agentAddress];
+        bytes32 digest = _hashTypedDataV4(
+            keccak256(
+                abi.encode(
+                    HUMAN_PROOF_AGENT_CONSENT_TYPEHASH, agentAddress, nullifier, proofProvider_, msg.sender, nonce
+                )
+            )
+        );
+        if (!SignatureChecker.isValidSignatureNow(agentAddress, digest, signature)) revert InvalidAgentSignature();
+        $.agentNonces[agentAddress] = nonce + 1;
     }
 
     /// @dev Verify an Ed25519 challenge signature from the agent, increment nonce, return agentKey
