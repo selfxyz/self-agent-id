@@ -292,7 +292,7 @@ The verifier executes checks in this order:
 1. **Header extraction** — Extract `x-self-agent-signature` and `x-self-agent-timestamp` (plus `x-self-agent-key` / `x-self-agent-keytype` for Ed25519). Missing headers result in immediate rejection.
 2. **Timestamp window** — Reject if the timestamp is more than 5 minutes old or more than 30 seconds in the future (both configurable).
 3. **Signature recovery** — Reconstruct the signed message and recover the signer (ECDSA) or verify the Ed25519 signature. The identity comes from the signature, not the address header.
-4. **Replay check** — Accept each signer + signed message once, whatever the signature encoding (default on). Fails closed with `Replay cache full` when the cache holds `replayCacheMaxEntries` unexpired entries.
+4. **Replay check** — Accept each signer + signed message once, whatever the signature encoding (default on). Fails closed with `Replay cache full` when the cache holds `replayCacheMaxEntries` unexpired entries, and with `Replay cache signer limit reached` when one signer holds `replayCacheMaxEntriesPerSigner` (default 1,000; builder `.replayCachePerSignerLimit(n)`) — size the latter at or above one agent's peak accepted requests per `maxAgeMs + maxClockSkewMs`.
 5. **On-chain proof** — `registry.isVerifiedAgent(agentKey)` (proof present) and `isProofFresh(agentId)` (not expired).
 6. **Provider check** — `getProofProvider(agentId)` must match Self Protocol (default on).
 7. **Sybil check** — `getAgentCountForHuman(nullifier) <= maxAgentsPerHuman` (default 1).
