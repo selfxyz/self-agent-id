@@ -159,3 +159,32 @@ describe("SelfAgent.fetch", () => {
     assert.strictEqual(headers.get("content-type"), null);
   });
 });
+
+describe("SelfAgent.isRegistered", () => {
+  it("reflects agent id and human proof, independent of proof expiry", async () => {
+    const agent = new SelfAgent({
+      privateKey: TEST_PRIVATE_KEY,
+      registryAddress: FAKE_REGISTRY,
+      rpcUrl: FAKE_RPC,
+    });
+    const stub = (agentId: bigint, hasProof: boolean) => {
+      (agent as unknown as { registry: unknown }).registry = {
+        getAgentId: async (key: string) => {
+          assert.strictEqual(key, agent.agentKey);
+          return agentId;
+        },
+        hasHumanProof: async () => hasProof,
+        // Freshness-gated on-chain; isRegistered must not consult it.
+        isVerifiedAgent: async () => {
+          throw new Error("isVerifiedAgent must not be called");
+        },
+      };
+    };
+    stub(0n, false);
+    assert.strictEqual(await agent.isRegistered(), false);
+    stub(7n, true);
+    assert.strictEqual(await agent.isRegistered(), true);
+    stub(7n, false);
+    assert.strictEqual(await agent.isRegistered(), false);
+  });
+});
