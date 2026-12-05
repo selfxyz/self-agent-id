@@ -468,6 +468,130 @@ describe("SelfAgentVerifier", () => {
       );
     });
 
+    it("accepts only one of many concurrent identical requests", async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            await gate;
+            return true;
+          },
+        },
+      );
+      const params = await signedParamsAt(Date.now());
+      const encodings = signatureEncodings(params.signature);
+
+      const pending = Promise.all(
+        [...encodings, ...encodings].map((signature) =>
+          verifier.verify({ ...params, signature }),
+        ),
+      );
+      await sleep(0);
+      assert.equal((verifier as any).pendingReplayKeys.size, 1);
+      release();
+      const results = await pending;
+
+      assert.equal(results.filter((r) => r.valid).length, 1);
+      assert.equal(
+        results.filter((r) => r.error === "Replay detected").length,
+        5,
+      );
+      assert.equal((verifier as any).replayCache.size, 1);
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+
+      const later = await verifier.verify(params);
+      assert.equal(later.error, "Replay detected");
+    });
+
+    it("lets a duplicate through after the in-flight request fails", async () => {
+      let verified = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            await gate;
+            return verified;
+          },
+        },
+      );
+      const params = await signedParamsAt(Date.now());
+
+      const first = verifier.verify(params);
+      const duplicate = await verifier.verify(params);
+      assert.equal(duplicate.error, "Replay detected");
+      release();
+      assert.equal((await first).error, "Agent not verified on-chain");
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+
+      verified = true;
+      const retry = await verifier.verify(params);
+      assert.equal(retry.valid, true, retry.error);
+    });
+
+    it("does not let in-flight unregistered keys use cache capacity", async () => {
+      const registeredKey = TEST_AGENT_KEY.toLowerCase();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0, replayCacheMaxEntries: 2 },
+        {
+          isVerifiedAgent: async (key: string) => {
+            if (key.toLowerCase() === registeredKey) return true;
+            await gate;
+            return false;
+          },
+        },
+      );
+      const now = Date.now();
+      const unregistered = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          signedParamsAt(
+            now,
+            "/api/test",
+            ethers.Wallet.createRandom().privateKey,
+          ),
+        ),
+      );
+
+      const inFlight = Promise.all(unregistered.map((p) => verifier.verify(p)));
+      await sleep(0);
+      assert.equal((verifier as any).pendingReplayKeys.size, 10);
+      assert.equal((verifier as any).replayCache.size, 0);
+
+      // A registered agent is accepted while the unregistered requests wait.
+      const during = await verifier.verify(
+        await signedParamsAt(now, "/api/during"),
+      );
+      assert.equal(during.valid, true, during.error);
+
+      release();
+      for (const r of await inFlight) {
+        assert.equal(r.valid, false);
+        assert.equal(r.error, "Agent not verified on-chain");
+      }
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+      assert.equal((verifier as any).replayCache.size, 1);
+      assert.equal((verifier as any).replaySignerCounts.size, 1);
+
+      // And after they settle.
+      const after = await verifier.verify(
+        await signedParamsAt(now, "/api/after"),
+      );
+      assert.equal(after.valid, true, after.error);
+      assert.equal((verifier as any).replayCache.size, 2);
+    });
+
+    it("clearCache also clears in-flight replay keys", async () => {
+      const verifier = createVerifierWithMock();
+      (verifier as any).pendingReplayKeys.add("x");
+      verifier.clearCache();
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+    });
+
     it("keeps no entry for a request that fails a later check", async () => {
       let verified = false;
       const verifier = createVerifierWithMock(
@@ -701,8 +825,11 @@ describe("SelfAgentVerifier", () => {
       );
 
       const pending = Promise.all(params.map((p) => verifier.verify(p)));
-      // All five reached the replay check before any on-chain call returned.
-      assert.equal(testSignerCount(verifier), 2);
+      await sleep(0);
+      // All five are in flight; none is recorded or counted until it passes.
+      assert.equal((verifier as any).pendingReplayKeys.size, 5);
+      assert.equal(testSignerCount(verifier), undefined);
+      assert.equal((verifier as any).replayCache.size, 0);
       release();
       const results = await pending;
 
