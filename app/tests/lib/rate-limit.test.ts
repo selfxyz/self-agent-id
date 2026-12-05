@@ -6,15 +6,17 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockIncrementWithWindow } = vi.hoisted(() => ({
+const { mockIncrementWithWindow, MockUnavailableError } = vi.hoisted(() => ({
   mockIncrementWithWindow: vi.fn(),
+  MockUnavailableError: class extends Error {},
 }));
 
 vi.mock("@/lib/security-store", () => ({
   incrementWithWindow: mockIncrementWithWindow,
+  SecurityStoreUnavailableError: MockUnavailableError,
 }));
 
-import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, STORE_UNAVAILABLE_RETRY_MS } from "@/lib/rate-limit";
 
 describe("checkRateLimit", () => {
   beforeEach(() => {
@@ -107,5 +109,29 @@ describe("checkRateLimit", () => {
       expect(r.allowed).toBe(false);
     }
     vi.unstubAllEnvs();
+  });
+
+  it("denies with a short retry hint when the shared store is unavailable", async () => {
+    mockIncrementWithWindow.mockRejectedValue(new MockUnavailableError("x"));
+    for (const fixed of [false, true]) {
+      const r = await checkRateLimit({
+        key: "d",
+        limit: 1000,
+        windowMs: 60_000,
+        fixed,
+      });
+      expect(r).toEqual({
+        allowed: false,
+        remaining: 0,
+        retryAfterMs: STORE_UNAVAILABLE_RETRY_MS,
+      });
+    }
+  });
+
+  it("rethrows unrelated errors", async () => {
+    mockIncrementWithWindow.mockRejectedValue(new TypeError("bug"));
+    await expect(
+      checkRateLimit({ key: "e", limit: 5, windowMs: 60_000 }),
+    ).rejects.toBeInstanceOf(TypeError);
   });
 });

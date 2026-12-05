@@ -5,10 +5,21 @@
 /**
  * Fixed-window rate limiter on top of the shared security store.
  *
- * Backed by Upstash when configured, otherwise per-instance memory.
+ * Backed by Upstash when configured, otherwise per-instance memory. Fails
+ * closed: if the configured store is unavailable every hit is denied with a
+ * short retry hint, so callers answer 429 + Retry-After instead of proceeding.
  */
 
-import { incrementWithWindow } from "@/lib/security-store";
+import {
+  incrementWithWindow,
+  SecurityStoreUnavailableError,
+} from "@/lib/security-store";
+
+/**
+ * Retry hint while the shared store is unavailable: long enough to avoid a
+ * tight retry loop, short enough that clients recover soon after it returns.
+ */
+export const STORE_UNAVAILABLE_RETRY_MS = 5_000;
 
 /**
  * Count one hit against `key` and report whether it is within the limit.
@@ -21,7 +32,10 @@ import { incrementWithWindow } from "@/lib/security-store";
  * @param params.windowMs - Window length in ms (floored, minimum 1).
  * @param params.fixed - Ignore RATE_LIMIT_MULTIPLIER (caps that bound spend, e.g. relayer gas).
  * @returns `allowed` (this hit is within the limit), `remaining` hits, and
- *   `retryAfterMs` until the window resets (at least 1).
+ *   `retryAfterMs` until the window resets (at least 1). When the shared
+ *   store is unavailable: `allowed: false`, `remaining: 0` and
+ *   `retryAfterMs` = {@link STORE_UNAVAILABLE_RETRY_MS}.
+ * @throws Errors other than SecurityStoreUnavailableError from the store.
  */
 export async function checkRateLimit(params: {
   key: string;
@@ -34,7 +48,18 @@ export async function checkRateLimit(params: {
   const safeLimit = Math.max(1, Math.floor(limit * scale));
   const safeWindow = Math.max(1, Math.floor(windowMs));
 
-  const { count, ttlMs } = await incrementWithWindow(key, safeWindow);
+  let count: number;
+  let ttlMs: number;
+  try {
+    ({ count, ttlMs } = await incrementWithWindow(key, safeWindow));
+  } catch (err) {
+    if (!(err instanceof SecurityStoreUnavailableError)) throw err;
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterMs: STORE_UNAVAILABLE_RETRY_MS,
+    };
+  }
   const allowed = count <= safeLimit;
   const remaining = Math.max(0, safeLimit - count);
 

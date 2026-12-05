@@ -78,7 +78,9 @@ tags:
       Limits: 20 write attempts per IP per hour, counted before the
       signature is checked (so a 429 there leaves the signature unused);
       relayed transactions are capped at 5 per IP, 2 per signer and 50
-      globally per hour.
+      globally per hour. If the shared limit and replay store is temporarily
+      unreachable, writes fail closed: a 429 (limits) or 503 (replay check),
+      both with `Retry-After`.
 
 
       A signature is consumed as soon as it verifies, so after any later
@@ -110,7 +112,7 @@ components:
 
   headers:
     RetryAfter:
-      description: Seconds until the rate-limit window resets.
+      description: Seconds to wait before retrying (e.g. until the rate-limit window resets).
       schema:
         type: integer
 
@@ -180,7 +182,10 @@ components:
           example:
             error: Request body too large
     RateLimited:
-      description: Rate limit exceeded
+      description: >
+        Rate limit exceeded, or the shared rate-limit store is temporarily
+        unavailable (requests are refused rather than counted per instance).
+        Retry after `Retry-After`.
       headers:
         Retry-After:
           $ref: "#/components/headers/RetryAfter"
@@ -247,14 +252,25 @@ components:
             $ref: "#/components/schemas/Error"
           example:
             error: "Signature expired: sign a fresh timestamp"
-    RelayerNotConfigured:
-      description: The deployment has no visa relayer (`RELAYER_PRIVATE_KEY` unset)
+    VisaWriteUnavailable:
+      description: >
+        The deployment has no visa relayer (`RELAYER_PRIVATE_KEY` unset), or
+        the shared replay store is temporarily unavailable (sent with
+        `Retry-After`; sign a fresh timestamp and retry).
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
-          example:
-            error: Visa relayer not configured
+          examples:
+            relayerNotConfigured:
+              value:
+                error: Visa relayer not configured
+            storeUnavailable:
+              value:
+                error: Temporarily unavailable. Try again shortly.
     QrPng:
       description: >
         QR code PNG (8 px per module with a 4-module quiet zone, roughly
@@ -2154,7 +2170,7 @@ paths:
         "502":
           $ref: "#/components/responses/VisaWriteFailed"
         "503":
-          $ref: "#/components/responses/RelayerNotConfigured"
+          $ref: "#/components/responses/VisaWriteUnavailable"
 
   /api/visa/migrate:
     post:
@@ -2248,7 +2264,7 @@ paths:
         "502":
           $ref: "#/components/responses/VisaWriteFailed"
         "503":
-          $ref: "#/components/responses/RelayerNotConfigured"
+          $ref: "#/components/responses/VisaWriteUnavailable"
 
   /api/visa/request-review:
     post:
@@ -2322,7 +2338,7 @@ paths:
         "502":
           $ref: "#/components/responses/VisaWriteFailed"
         "503":
-          $ref: "#/components/responses/RelayerNotConfigured"
+          $ref: "#/components/responses/VisaWriteUnavailable"
 
   # ── Discovery ────────────────────────────────────────────────────
   /:

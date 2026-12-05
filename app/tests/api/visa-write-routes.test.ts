@@ -642,3 +642,75 @@ describe("POST /api/visa/request-review", () => {
     expect(res.status).toBe(400);
   });
 });
+
+describe("visa writes with Upstash configured but unavailable", () => {
+  const bodies = {
+    claim: { chainId: CHAIN, agentId: "61", targetTier: 1 },
+    migrate: {
+      chainId: CHAIN,
+      oldAgentId: BigInt(owner.address).toString(),
+      newAgentId: "61",
+      connectedWallet: owner.address,
+    },
+    "request-review": { chainId: CHAIN, agentId: "61", targetTier: 3 },
+  } as const;
+  const routes = Object.keys(bodies) as (keyof typeof bodies)[];
+
+  /**
+   * Stub fetch as an Upstash REST endpoint.
+   *
+   * @param failReplayClaims - Fail only the replay-guard SET ("1" NX); the
+   *   counter commands succeed. Otherwise every command fails.
+   */
+  function stubUpstash(failReplayClaims: boolean): void {
+    vi.stubEnv("UPSTASH_REDIS_REST_URL", "https://store.example.test");
+    vi.stubEnv("UPSTASH_REDIS_REST_TOKEN", "test-token");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init: RequestInit) => {
+        const [cmd, , value] = JSON.parse(init.body as string) as string[];
+        if (!failReplayClaims || (cmd === "SET" && value === "1")) {
+          throw new TypeError("fetch failed");
+        }
+        const result = cmd === "SET" ? "OK" : cmd === "INCR" ? 1 : 60_000;
+        return new Response(JSON.stringify({ result }), { status: 200 });
+      }),
+    );
+  }
+
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("answers 429 with Retry-After when the rate-limit store fails", async () => {
+    stubUpstash(false);
+    for (const route of routes) {
+      const { res } = await call(route, await signedBody(route, bodies[route]));
+      expect(res.status).toBe(429);
+      expect(res.headers.get("Retry-After")).toBe("5");
+    }
+    expect(visa.mintVisa).not.toHaveBeenCalled();
+    expect(visa.requestReview).not.toHaveBeenCalled();
+  });
+
+  it("answers 503 with Retry-After when the replay store fails", async () => {
+    stubUpstash(true);
+    for (const route of routes) {
+      const { res, body } = await call(
+        route,
+        await signedBody(route, bodies[route]),
+      );
+      expect(res.status).toBe(503);
+      expect(res.headers.get("Retry-After")).toBe("5");
+      expect(body.error).toMatch(/Temporarily unavailable/);
+    }
+    expect(visa.mintVisa).not.toHaveBeenCalled();
+    expect(visa.requestReview).not.toHaveBeenCalled();
+    expect(visa.updateMetrics).not.toHaveBeenCalled();
+  });
+});
