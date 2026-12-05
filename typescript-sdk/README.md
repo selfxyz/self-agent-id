@@ -74,11 +74,12 @@ npx -p @selfxyz/agent-sdk self-agent register export --session .self/session.jso
 
 ## Gotchas
 
-| Symptom                                | Fix                                                                                               |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `Human has N agents (max 1)`           | `.sybilLimit(0)` or a higher number                                                               |
-| `Agent not verified on-chain` on POSTs | Body bytes changed: verify `req.rawBody`, not re-serialized JSON                                  |
-| `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge` |
-| `Timestamp expired or invalid`         | Clock skew over 5 min                                                                             |
+| Symptom                                | Fix                                                                                                                        |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `Human has N agents (max 1)`           | `.sybilLimit(0)` or a higher number                                                                                        |
+| `Agent not verified on-chain` on POSTs | Body bytes changed: verify `req.rawBody`, not re-serialized JSON                                                           |
+| `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge`                          |
+| `Timestamp expired or invalid`         | Clock skew over 5 min                                                                                                      |
+| Deregistered agent still accepted      | On-chain status is cached for 10 s by default: lower `.cacheTtl(ms)` for faster pickup (more RPC calls), or `0` to disable |
 
 Env: `SELF_AGENT_API_BASE` (default `https://agent-api.self.xyz`). License: [BUSL-1.1](../LICENSE).

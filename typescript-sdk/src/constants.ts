@@ -81,8 +81,14 @@ export const DEFAULT_RPC_URL = NETWORKS.mainnet.rpcUrl;
 /** Default signature validity window (5 minutes) */
 export const DEFAULT_MAX_AGE_MS = 5 * 60 * 1000;
 
-/** Default cache TTL for on-chain status (1 minute) */
-export const DEFAULT_CACHE_TTL_MS = 60_000;
+/**
+ * Default TTL for the verifier's on-chain status cache (10 seconds).
+ *
+ * Bounds how long a deregistered or revoked agent can still be accepted by a
+ * running verifier. Shorter values pick up registry changes sooner at the cost
+ * of more RPC calls; `0` disables the cache.
+ */
+export const DEFAULT_CACHE_TTL_MS = 10_000;
 
 /** Base URL for the human proof re-authentication portal. */
 export const REAUTH_BASE_URL = "https://agent-api.self.xyz";
