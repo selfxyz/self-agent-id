@@ -797,7 +797,11 @@ function commandOpen(flags: FlagMap): void {
 
 /** Result of one registry poll for a CLI session's agent. */
 interface OnChainPoll {
-  /** The agent key has a human proof (`isVerifiedAgent`); it may have expired. */
+  /**
+   * The agent key maps to an agent (`getAgentId != 0`) with a human proof
+   * (`hasHumanProof`); the proof may have expired. Not `isVerifiedAgent`,
+   * which also requires a fresh proof.
+   */
   registered: boolean;
   /** `registered && isProofFresh(agentId)`: false when the freshness read fails. */
   verified: boolean;
@@ -808,16 +812,17 @@ interface OnChainPoll {
 }
 
 /**
- * Queries the on-chain registry for the session's agent: whether its key is
- * registered, its token ID and, for a registered agent, whether its human
- * proof is still fresh (`isProofFresh`).
+ * Queries the on-chain registry for the session's agent: its token ID
+ * (`getAgentId`), whether it is registered (non-zero ID with `hasHumanProof`)
+ * and, for a registered agent, whether its human proof is still fresh
+ * (`isProofFresh`).
  *
  * An expired proof, or a failed freshness read, is reported as not verified
  * (fails closed).
  *
  * @param session - CLI session containing network and agent address info.
  * @returns Registration and verification status plus the agent ID.
- * @throws If the `isVerifiedAgent` or `getAgentId` RPC call fails.
+ * @throws If the `getAgentId` or `hasHumanProof` RPC call fails.
  */
 async function pollOnChain(session: CliSession): Promise<OnChainPoll> {
   const provider = new ethers.JsonRpcProvider(session.network.rpcUrl);
@@ -842,14 +847,14 @@ async function readOnChainStatus(
 ): Promise<OnChainPoll> {
   const registry = typedRegistry(session.network.registryAddress, provider);
   const agentKey = expectedAgentKeyHex(session.registration.agentAddress);
-  const [registeredRaw, agentIdRaw] = await Promise.all([
-    registry.isVerifiedAgent(agentKey),
-    registry.getAgentId(agentKey),
-  ]);
-  const registered = Boolean(registeredRaw);
-  const agentIdBig = BigInt(agentIdRaw);
+  // "Registered" is getAgentId != 0 && hasHumanProof, not isVerifiedAgent:
+  // isVerifiedAgent also requires a fresh proof, which would hide the
+  // expired-proof case below.
+  const agentIdBig = BigInt(await registry.getAgentId(agentKey));
   const agentId = agentIdBig.toString();
-  if (!registered || agentIdBig === 0n) {
+  const registered =
+    agentIdBig !== 0n && Boolean(await registry.hasHumanProof(agentIdBig));
+  if (!registered) {
     return { registered, verified: false, agentId };
   }
 
@@ -897,10 +902,12 @@ async function commandDeregisterWait(flags: FlagMap): Promise<void> {
  * the QR code URL, then polls the on-chain registry until the operation
  * completes or times out.
  *
- * Registration completes only once the agent is registered with a fresh human
- * proof (`isProofFresh`); a registered agent whose proof has expired, or whose
- * freshness cannot be read, is never reported as verified and the wait ends
- * in a timeout that names the reason.
+ * Registration completes only once the agent is registered (`getAgentId != 0`
+ * and `hasHumanProof`) with a fresh human proof (`isProofFresh`); a registered
+ * agent whose proof has expired, or whose freshness cannot be read, is never
+ * reported as verified and the wait ends in a timeout that names the reason.
+ * Deregistration completes only once `getAgentId` returns 0, so an agent whose
+ * proof merely expired is not reported as deregistered.
  *
  * A timeout exits with code 2 and leaves the session's stage unchanged (only
  * `lastError` is recorded); the session is marked "expired" only once its
