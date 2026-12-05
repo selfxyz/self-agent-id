@@ -258,7 +258,7 @@ Agent cards are stored as JSON strings in the registry's metadata mapping. `upda
 | `SelfFreshnessChecker`   | No       | `isValidAgent(agentId) → bool`, `validateAgent(agentId) → (valid, fresh, registeredAt, blockAge, proofProvider)`, `validateBatch(ids)`                       |
 
 - `SelfReputationSignal` / `SelfFreshnessChecker` are stateless wrappers in `contracts/src` with no canonical deployment; deploy your own or read the registry directly.
-- `SelfFreshnessChecker` "fresh" = registered within `freshnessThreshold` blocks (default 6,307,200 ≈ **73 days** at Celo's ~1 s blocks; owner-settable). This is separate from proof expiry — use `isProofFresh(agentId)` for that.
+- `SelfFreshnessChecker` "fresh" = `hasHumanProof && isProofFresh(agentId)` (the registry's proof expiry, extended by refresh). `freshnessThreshold` is legacy and does not affect results.
 - Addresses: [contracts.md](../../self-agent-id-overview/references/contracts.md).
 
 ---

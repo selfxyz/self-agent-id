@@ -251,7 +251,7 @@ interface ISelfFreshnessChecker {
 
 ### Basic Humanity Check
 
-The simplest on-chain verification — confirm an agent has a human proof that has not expired. `hasHumanProof` (and `isVerifiedAgent`) stay `true` after the proof expires, so always pair them with `isProofFresh`.
+The simplest on-chain verification — confirm an agent has a human proof that has not expired. `hasHumanProof` stays `true` after the proof expires, so always pair it with `isProofFresh`. `isVerifiedAgent` also requires a fresh proof on newer registry implementations, but not on older deployments, so pair it with `isProofFresh` as well.
 
 ```solidity
 IERC8004ProofOfHuman registry = IERC8004ProofOfHuman(REGISTRY_ADDRESS);
@@ -292,11 +292,11 @@ function requireStrength(uint256 agentId, uint8 minScore) internal view {
 
 ### Registration Block Age (Optional)
 
-`isProofFresh` covers expiry. To also cap how long ago the agent registered, compare `agentRegisteredAt(agentId)` with `block.number`, or use your own `SelfFreshnessChecker` deployment (default 6,307,200 blocks ≈ 73 days at ~1 s/block):
+`isProofFresh` covers expiry (and is extended by refresh). To also cap how long ago the agent registered, compare `agentRegisteredAt(agentId)` with `block.number`. `SelfFreshnessChecker` does not do this: its `isValidAgent` is `hasHumanProof && isProofFresh`, and `blockAge` is informational only.
 
 ```solidity
-ISelfFreshnessChecker checker = ISelfFreshnessChecker(MY_FRESHNESS_CHECKER);
-require(checker.isValidAgent(agentId), "Registration too old");
+uint256 registeredAt = registry.agentRegisteredAt(agentId);
+require(registeredAt != 0 && block.number - registeredAt <= MAX_REGISTRATION_AGE_BLOCKS, "Registration too old");
 ```
 
 ### Sybil Detection
@@ -423,7 +423,7 @@ function verifyByAddress(address agentAddress) internal view returns (uint256 ag
     require(registry.isVerifiedAgent(agentKey), "Not verified");
 
     agentId = registry.getAgentId(agentKey);
-    // isVerifiedAgent ignores expiry: check freshness too
+    // Older registry deployments' isVerifiedAgent ignores expiry: check freshness too
     require(registry.isProofFresh(agentId), "Proof expired");
     require(registry.getProofProvider(agentId) == selfProvider, "Wrong provider");
 

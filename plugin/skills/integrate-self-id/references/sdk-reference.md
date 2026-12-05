@@ -47,7 +47,7 @@ Check whether the agent has a human proof on-chain (it may have expired).
 const registered: boolean = await agent.isRegistered();
 ```
 
-Returns `true` if the agent key has a human proof recorded in the registry (`isVerifiedAgent`). Returns `false` if unregistered or deregistered. It does **not** check proof freshness — use `getInfo().isVerified` (`hasHumanProof && isProofFresh`) for that.
+Returns `true` if the agent key has a human proof recorded in the registry (`getAgentId` + `hasHumanProof`). Returns `false` if unregistered or deregistered. It does **not** check proof freshness — use `getInfo().isVerified` (`hasHumanProof && isProofFresh`) for that.
 
 ---
 
