@@ -34,6 +34,18 @@ describe("securityStore (memory mode)", () => {
     expect(securityStoreMode()).toBe("memory");
   });
 
+  it("does not call fetch", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await setIfAbsentWithTtl("mem-no-fetch", 60000);
+      await incrementWithWindow("mem-no-fetch-counter", 60000);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("setIfAbsentWithTtl: returns true on the first insert", async () => {
     const result = await setIfAbsentWithTtl("mem-test-1", 60000);
     expect(result).toBe(true);
@@ -108,7 +120,9 @@ describe("securityStore (upstash mode)", () => {
   let securityStoreMode: typeof import("@/lib/security-store").securityStoreMode;
   let setIfAbsentWithTtl: typeof import("@/lib/security-store").setIfAbsentWithTtl;
   let incrementWithWindow: typeof import("@/lib/security-store").incrementWithWindow;
+  let SecurityStoreUnavailableError: typeof import("@/lib/security-store").SecurityStoreUnavailableError;
   let fetchMock: ReturnType<typeof vi.fn>;
+  let errorSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -117,17 +131,41 @@ describe("securityStore (upstash mode)", () => {
 
     fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const mod = await import("@/lib/security-store");
     securityStoreMode = mod.securityStoreMode;
     setIfAbsentWithTtl = mod.setIfAbsentWithTtl;
     incrementWithWindow = mod.incrementWithWindow;
+    SecurityStoreUnavailableError = mod.SecurityStoreUnavailableError;
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
+
+  /**
+   * Queue one Upstash REST reply.
+   *
+   * @param body - JSON body, or a raw string for a non-JSON body.
+   * @param status - HTTP status (default 200).
+   */
+  function reply(body: unknown, status = 200): void {
+    fetchMock.mockResolvedValueOnce(
+      new Response(typeof body === "string" ? body : JSON.stringify(body), {
+        status,
+      }),
+    );
+  }
+
+  /** Assert that nothing logged so far contains the configured URL or token. */
+  function expectNoSecretsLogged(): void {
+    const logged = JSON.stringify(errorSpy.mock.calls);
+    expect(logged).not.toContain("fake-token");
+    expect(logged).not.toContain("fake-upstash");
+  }
 
   it("reports upstash mode with env vars", () => {
     expect(securityStoreMode()).toBe("upstash");
@@ -158,13 +196,6 @@ describe("securityStore (upstash mode)", () => {
     expect(result).toBe(false);
   });
 
-  it("setIfAbsentWithTtl: falls back to memory on fetch failure", async () => {
-    fetchMock.mockRejectedValueOnce(new Error("network error"));
-
-    const result = await setIfAbsentWithTtl("upstash-fallback", 5000);
-    expect(result).toBe(true);
-  });
-
   it("incrementWithWindow: creates the key with its TTL before incrementing", async () => {
     for (const result of ["OK", 1, 59000]) {
       fetchMock.mockResolvedValueOnce(
@@ -183,5 +214,99 @@ describe("securityStore (upstash mode)", () => {
       ["INCR", "upstash-counter"],
       ["PTTL", "upstash-counter"],
     ]);
+  });
+
+  it("sends every command with a timeout signal", async () => {
+    reply({ result: "OK" });
+    await setIfAbsentWithTtl("upstash-signal", 5000);
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  describe("fails closed when Upstash is unavailable", () => {
+    const failures: [string, () => void][] = [
+      ["fetch throws", () => fetchMock.mockRejectedValueOnce(new Error("x"))],
+      [
+        "fetch times out",
+        () =>
+          fetchMock.mockRejectedValueOnce(
+            new DOMException("timed out", "TimeoutError"),
+          ),
+      ],
+      ["HTTP 500", () => reply({ error: "internal" }, 500)],
+      ["a non-JSON body", () => reply("<html>bad gateway</html>")],
+      ["an error body with status 200", () => reply({ error: "ERR" })],
+      ["a body without a result", () => reply({})],
+    ];
+
+    for (const [name, fail] of failures) {
+      it(`setIfAbsentWithTtl throws on ${name}`, async () => {
+        fail();
+        await expect(
+          setIfAbsentWithTtl("upstash-down", 5000),
+        ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+        expectNoSecretsLogged();
+      });
+
+      it(`incrementWithWindow throws on ${name}`, async () => {
+        fail();
+        await expect(
+          incrementWithWindow("upstash-down-counter", 60000),
+        ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+        expectNoSecretsLogged();
+      });
+    }
+
+    it("setIfAbsentWithTtl never claims keys in process memory", async () => {
+      // Two failures for the same key: both must throw, neither may report
+      // the key as freshly inserted.
+      fetchMock.mockRejectedValue(new Error("network error"));
+      for (let i = 0; i < 2; i++) {
+        await expect(
+          setIfAbsentWithTtl("upstash-no-memory", 5000),
+        ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+      }
+    });
+
+    it("setIfAbsentWithTtl throws on an unexpected SET result", async () => {
+      reply({ result: "QUEUED" });
+      await expect(
+        setIfAbsentWithTtl("upstash-odd", 5000),
+      ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+    });
+
+    it("incrementWithWindow throws when a later command fails", async () => {
+      reply({ result: "OK" });
+      reply({ error: "internal" }, 500);
+      await expect(
+        incrementWithWindow("upstash-incr-fail", 60000),
+      ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+    });
+
+    it("incrementWithWindow throws on a non-integer count or TTL", async () => {
+      reply({ result: "OK" });
+      reply({ result: null });
+      await expect(
+        incrementWithWindow("upstash-null-count", 60000),
+      ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+
+      reply({ result: "OK" });
+      reply({ result: 1 });
+      reply({ result: "soon" });
+      await expect(
+        incrementWithWindow("upstash-bad-ttl", 60000),
+      ).rejects.toBeInstanceOf(SecurityStoreUnavailableError);
+    });
+
+    it("names the failure class without the response body", async () => {
+      reply({ error: "ERR detail" }, 503);
+      const err = await setIfAbsentWithTtl("upstash-msg", 5000).catch(
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(SecurityStoreUnavailableError);
+      expect((err as Error).message).toBe(
+        "Security store unavailable: http 503",
+      );
+    });
   });
 });
