@@ -23,6 +23,7 @@ import {
   DEFAULT_MAX_AGE_MS,
   DEFAULT_MAX_CLOCK_SKEW_MS,
   DEFAULT_REPLAY_CACHE_MAX_ENTRIES,
+  DEFAULT_REPLAY_CACHE_MAX_ENTRIES_PER_SIGNER,
   DEFAULT_CACHE_TTL_MS,
   NETWORKS,
   DEFAULT_NETWORK,
@@ -84,6 +85,21 @@ export interface VerifierConfig {
    * window (the default covers about 30 requests/s with the 5-minute window).
    */
   replayCacheMaxEntries?: number;
+  /**
+   * Max live replay-cache entries per signer (recovered secp256k1 address, or
+   * Ed25519 public key). Default: 1,000 (10% of the default total), capped at
+   * `replayCacheMaxEntries` when that is set lower.
+   *
+   * Keeps one agent from filling the shared cache: a signer at its limit gets
+   * "Replay cache signer limit reached" until its own entries expire, while
+   * other signers are still accepted. Nothing is evicted. Set it at or above
+   * the peak number of requests one agent has accepted per
+   * `maxAgeMs + maxClockSkewMs` window (the default allows about 3
+   * requests/s per agent with the 5-minute window). Must be a positive
+   * integer no larger than `replayCacheMaxEntries`, otherwise the constructor
+   * throws a `RangeError`.
+   */
+  replayCacheMaxEntriesPerSigner?: number;
   /** Minimum age for agent's human (credential check, default: disabled). Requires `includeCredentials`. */
   minimumAge?: number;
   /** Require OFAC screening passed (credential check, default: false). Requires `includeCredentials`. */
@@ -124,6 +140,8 @@ export interface VerifierFromConfig {
   replayProtection?: boolean;
   /** Replay cache capacity (see `VerifierConfig.replayCacheMaxEntries`) */
   replayCacheMaxEntries?: number;
+  /** Per-signer replay cache limit (see `VerifierConfig.replayCacheMaxEntriesPerSigner`) */
+  replayCacheMaxEntriesPerSigner?: number;
   maxAgeMs?: number;
   /** Allowed future clock skew (see `VerifierConfig.maxClockSkewMs`) */
   maxClockSkewMs?: number;
@@ -212,6 +230,8 @@ interface CacheEntry {
  */
 interface ReplayEntry {
   expiresAt: number;
+  /** Signer the entry is counted against (see `replaySignerCounts`). */
+  signer: string;
 }
 
 /** A replay-cache slot held by an in-flight `verify()` call. */
@@ -306,6 +326,7 @@ export class VerifierBuilder {
   private _includeCredentials?: boolean;
   private _requireSelfProvider?: boolean;
   private _enableReplayProtection?: boolean;
+  private _replayCacheMaxEntriesPerSigner?: number;
   private _minimumAge?: number;
   private _requireOFACPassed?: boolean;
   private _allowedNationalities?: string[];
@@ -421,6 +442,18 @@ export class VerifierBuilder {
   }
 
   /**
+   * Set the max live replay-cache entries per signer
+   * (see `VerifierConfig.replayCacheMaxEntriesPerSigner`).
+   *
+   * @param n - Positive integer, at most the replay cache capacity (default 1,000).
+   * @returns This builder.
+   */
+  replayCachePerSignerLimit(n: number): this {
+    this._replayCacheMaxEntriesPerSigner = n;
+    return this;
+  }
+
+  /**
    * Include ZK credentials in the verification result.
    *
    * @returns This builder.
@@ -487,6 +520,7 @@ export class VerifierBuilder {
         needsCredentials || this._includeCredentials || undefined,
       requireSelfProvider: this._requireSelfProvider,
       enableReplayProtection: this._enableReplayProtection,
+      replayCacheMaxEntriesPerSigner: this._replayCacheMaxEntriesPerSigner,
       minimumAge: this._minimumAge,
       requireOFACPassed: this._requireOFACPassed,
       allowedNationalities: this._allowedNationalities,
@@ -527,12 +561,15 @@ export class SelfAgentVerifier {
   private requireSelfProvider: boolean;
   private enableReplayProtection: boolean;
   private replayCacheMaxEntries: number;
+  private replayCacheMaxEntriesPerSigner: number;
   private minimumAge: number | undefined;
   private requireOFACPassed: boolean;
   private allowedNationalities: string[] | undefined;
   private rateLimiter: RateLimiter | null;
   private cache = new Map<string, CacheEntry>();
   private replayCache = new Map<string, ReplayEntry>();
+  /** Live replay entries per signer; zero counts are deleted. */
+  private replaySignerCounts = new Map<string, number>();
   private selfProviderCache: { address: string; expiresAt: number } | null =
     null;
 
@@ -541,6 +578,8 @@ export class SelfAgentVerifier {
    * sybil limit 1, replay protection and the Self provider check on.
    *
    * @param config - Optional overrides (see `VerifierConfig`).
+   * @throws RangeError if `replayCacheMaxEntriesPerSigner` is not a positive
+   *   integer or exceeds `replayCacheMaxEntries`.
    */
   constructor(config: VerifierConfig = {}) {
     const net = NETWORKS[config.network ?? DEFAULT_NETWORK];
@@ -558,6 +597,24 @@ export class SelfAgentVerifier {
     this.enableReplayProtection = config.enableReplayProtection ?? true;
     this.replayCacheMaxEntries =
       config.replayCacheMaxEntries ?? DEFAULT_REPLAY_CACHE_MAX_ENTRIES;
+    const perSigner = config.replayCacheMaxEntriesPerSigner;
+    if (perSigner === undefined) {
+      this.replayCacheMaxEntriesPerSigner = Math.min(
+        DEFAULT_REPLAY_CACHE_MAX_ENTRIES_PER_SIGNER,
+        this.replayCacheMaxEntries,
+      );
+    } else if (
+      !Number.isInteger(perSigner) ||
+      perSigner < 1 ||
+      perSigner > this.replayCacheMaxEntries
+    ) {
+      throw new RangeError(
+        "replayCacheMaxEntriesPerSigner must be a positive integer no larger " +
+          `than replayCacheMaxEntries (${this.replayCacheMaxEntries}); got ${perSigner}`,
+      );
+    } else {
+      this.replayCacheMaxEntriesPerSigner = perSigner;
+    }
     this.minimumAge = config.minimumAge;
     this.requireOFACPassed = config.requireOFACPassed ?? false;
     this.allowedNationalities = config.allowedNationalities;
@@ -600,6 +657,7 @@ export class SelfAgentVerifier {
       requireSelfProvider: cfg.requireSelfProvider,
       enableReplayProtection: cfg.replayProtection,
       replayCacheMaxEntries: cfg.replayCacheMaxEntries,
+      replayCacheMaxEntriesPerSigner: cfg.replayCacheMaxEntriesPerSigner,
       minimumAge: cfg.requireAge,
       requireOFACPassed: cfg.requireOFAC,
       allowedNationalities: cfg.requireNationality,
@@ -667,7 +725,8 @@ export class SelfAgentVerifier {
 
     let signerAddress: string;
     let agentKey: string;
-    let replayKey: string;
+    // Replay signer: the recovered address or the verified Ed25519 key.
+    let signerKey: string;
 
     if (keytype === "ed25519") {
       // 3a. Ed25519: verify against the supplied public key.
@@ -695,7 +754,7 @@ export class SelfAgentVerifier {
       const pubkeyBytes = ethers.getBytes(params.agentKey);
       const hash = ethers.keccak256(pubkeyBytes);
       signerAddress = ethers.getAddress("0x" + hash.slice(-40));
-      replayKey = `ed25519:${ethers.hexlify(pubkeyBytes)}:${message.toLowerCase()}`;
+      signerKey = `ed25519:${ethers.hexlify(pubkeyBytes)}`;
     } else {
       // 3b. secp256k1: recover the signer address from the signature.
       try {
@@ -708,7 +767,7 @@ export class SelfAgentVerifier {
       }
 
       agentKey = ethers.zeroPadValue(signerAddress, 32);
-      replayKey = `secp256k1:${signerAddress.toLowerCase()}:${message.toLowerCase()}`;
+      signerKey = `secp256k1:${signerAddress.toLowerCase()}`;
     }
 
     // 4. Replay: reserve the slot for this signer + signed message.
@@ -720,9 +779,12 @@ export class SelfAgentVerifier {
     //      duplicates are rejected while the first one is in flight.
     //    - Released if any later check fails or throws; only accepted requests
     //      keep their entry.
+    //    - Counted against the signer, which may hold at most
+    //      replayCacheMaxEntriesPerSigner live entries.
     let reservation: ReplayReservation | null = null;
     if (this.enableReplayProtection) {
-      const reserved = this.reserveReplay(replayKey, ts);
+      const replayKey = `${signerKey}:${message.toLowerCase()}`;
+      const reserved = this.reserveReplay(signerKey, replayKey, ts);
       if (typeof reserved === "string") {
         return {
           ...empty,
@@ -1118,36 +1180,60 @@ export class SelfAgentVerifier {
     this.cache.clear();
     this.selfProviderCache = null;
     this.replayCache.clear();
+    this.replaySignerCounts.clear();
   }
 
   /**
    * Reserve the replay-cache slot for a signed request.
    *
-   * Synchronous, so the check and the insert cannot interleave with another
-   * `verify()` call. Expired entries are pruned when the cache is full; live
-   * entries are never evicted, and the request is rejected instead.
+   * Synchronous, so the checks and the insert cannot interleave with another
+   * `verify()` call. Expired entries are pruned when the cache or the
+   * signer's quota is full; live entries are never evicted, and the request
+   * is rejected instead.
    *
+   * @param signer - Signer key (recovered address or Ed25519 public key).
    * @param key - Signer + signed message hash.
    * @param ts - Signed timestamp (ms); the entry lives through `ts + maxAgeMs`.
-   * @returns The reservation, "Replay detected" if the slot is taken, or
-   *   "Replay cache full" if no slot is free.
+   * @returns The reservation, "Replay detected" if the slot is taken,
+   *   "Replay cache full" if no slot is free, or "Replay cache signer limit
+   *   reached" if the signer holds `replayCacheMaxEntriesPerSigner` live
+   *   entries.
    */
-  private reserveReplay(key: string, ts: number): ReplayReservation | string {
+  private reserveReplay(
+    signer: string,
+    key: string,
+    ts: number,
+  ): ReplayReservation | string {
     const now = Date.now();
     const existing = this.replayCache.get(key);
-    if (existing && existing.expiresAt >= now) {
-      return "Replay detected";
+    if (existing) {
+      if (existing.expiresAt >= now) return "Replay detected";
+      this.deleteReplayEntry(key, existing);
     }
 
-    if (this.replayCache.size >= this.replayCacheMaxEntries) {
+    if (
+      (this.replaySignerCounts.get(signer) ?? 0) >=
+        this.replayCacheMaxEntriesPerSigner ||
+      this.replayCache.size >= this.replayCacheMaxEntries
+    ) {
       this.pruneReplayCache(now);
       if (this.replayCache.size >= this.replayCacheMaxEntries) {
         return "Replay cache full";
       }
+      if (
+        (this.replaySignerCounts.get(signer) ?? 0) >=
+        this.replayCacheMaxEntriesPerSigner
+      ) {
+        return "Replay cache signer limit reached";
+      }
     }
 
-    const entry: ReplayEntry = { expiresAt: ts + this.maxAgeMs };
+    const entry: ReplayEntry = { expiresAt: ts + this.maxAgeMs, signer };
     this.replayCache.set(key, entry);
+    this.replaySignerCounts.set(
+      signer,
+      (this.replaySignerCounts.get(signer) ?? 0) + 1,
+    );
     return { key, entry };
   }
 
@@ -1158,7 +1244,24 @@ export class SelfAgentVerifier {
    */
   private releaseReplay(reservation: ReplayReservation): void {
     if (this.replayCache.get(reservation.key) === reservation.entry) {
-      this.replayCache.delete(reservation.key);
+      this.deleteReplayEntry(reservation.key, reservation.entry);
+    }
+  }
+
+  /**
+   * Remove a replay entry and decrement its signer's count, dropping the
+   * count when it reaches zero so the map only holds signers with entries.
+   *
+   * @param key - Replay key of the entry.
+   * @param entry - The entry currently stored under `key`.
+   */
+  private deleteReplayEntry(key: string, entry: ReplayEntry): void {
+    this.replayCache.delete(key);
+    const count = (this.replaySignerCounts.get(entry.signer) ?? 0) - 1;
+    if (count > 0) {
+      this.replaySignerCounts.set(entry.signer, count);
+    } else {
+      this.replaySignerCounts.delete(entry.signer);
     }
   }
 
@@ -1170,7 +1273,7 @@ export class SelfAgentVerifier {
   private pruneReplayCache(now: number): void {
     for (const [key, entry] of this.replayCache) {
       if (entry.expiresAt < now) {
-        this.replayCache.delete(key);
+        this.deleteReplayEntry(key, entry);
       }
     }
   }

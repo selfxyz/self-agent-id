@@ -51,6 +51,10 @@ const DEFAULT_MAX_AGENTS_PER_HUMAN = 1;
 const MAX_AGE_MS = 5 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 30 * 1000;
 const MAX_REPLAY_ENTRIES = 10_000;
+// Same as DEFAULT_REPLAY_CACHE_MAX_ENTRIES_PER_SIGNER in the SDK: 10% of the
+// cache, so one agent cannot fill it (about 3 accepted requests/s per agent
+// over the 5-minute window plus 30 s skew).
+const MAX_REPLAY_ENTRIES_PER_SIGNER = 1_000;
 
 /**
  * Check an agent against a verification policy, reading the registry.
@@ -234,7 +238,9 @@ function getVerifier(
 
 // Per-process replay cache: key = signer + signed message hash, so any
 // re-encoding of the same signature maps to the same entry.
-const seenRequests = new Map<string, number>();
+// Each entry is counted against its signer; zero counts are deleted.
+const seenRequests = new Map<string, { expiresAt: number; signer: string }>();
+const signerCounts = new Map<string, number>();
 
 /**
  * Check whether verify-request replay protection is on.
@@ -246,29 +252,59 @@ function replayEnabled(): boolean {
 }
 
 /**
+ * Remove a replay entry and decrement its signer's count.
+ *
+ * @param key - Replay key.
+ * @param signer - Signer the entry is counted against.
+ */
+function forgetRequest(key: string, signer: string): void {
+  seenRequests.delete(key);
+  const count = (signerCounts.get(signer) ?? 0) - 1;
+  if (count > 0) signerCounts.set(signer, count);
+  else signerCounts.delete(signer);
+}
+
+/**
  * Record a verified request in the per-process replay cache.
  *
- * Fails closed when the cache is full of unexpired entries.
+ * Fails closed when the cache is full of unexpired entries, or when the
+ * signer already holds MAX_REPLAY_ENTRIES_PER_SIGNER unexpired entries.
  *
+ * @param signer - Recovered signer address.
  * @param key - Signer + signed message.
  * @param expiresAt - When the entry may be forgotten (unix ms).
- * @returns null after recording; "Replay detected" if already seen; or
- *   "Replay cache is full; retry shortly".
+ * @returns null after recording; "Replay detected" if already seen;
+ *   "Replay cache is full; retry shortly"; or
+ *   "Replay cache signer limit reached; retry shortly".
  */
-export function recordRequest(key: string, expiresAt: number): string | null {
+export function recordRequest(
+  signer: string,
+  key: string,
+  expiresAt: number,
+): string | null {
   const now = Date.now();
   const seen = seenRequests.get(key);
-  if (seen !== undefined && seen > now) return "Replay detected";
-  if (seenRequests.size >= MAX_REPLAY_ENTRIES) {
-    for (const [k, exp] of seenRequests) {
-      if (exp <= now) seenRequests.delete(k);
+  if (seen !== undefined) {
+    if (seen.expiresAt > now) return "Replay detected";
+    forgetRequest(key, seen.signer);
+  }
+  if (
+    seenRequests.size >= MAX_REPLAY_ENTRIES ||
+    (signerCounts.get(signer) ?? 0) >= MAX_REPLAY_ENTRIES_PER_SIGNER
+  ) {
+    for (const [k, entry] of seenRequests) {
+      if (entry.expiresAt <= now) forgetRequest(k, entry.signer);
     }
     // Fail closed rather than evict live entries an attacker could replay.
     if (seenRequests.size >= MAX_REPLAY_ENTRIES) {
       return "Replay cache is full; retry shortly";
     }
+    if ((signerCounts.get(signer) ?? 0) >= MAX_REPLAY_ENTRIES_PER_SIGNER) {
+      return "Replay cache signer limit reached; retry shortly";
+    }
   }
-  seenRequests.set(key, expiresAt);
+  seenRequests.set(key, { expiresAt, signer });
+  signerCounts.set(signer, (signerCounts.get(signer) ?? 0) + 1);
   return null;
 }
 
@@ -346,7 +382,7 @@ export async function handleVerifyRequest(
 
   const replayKey = `${recovered}:${message}`;
   const replayProtection = replayEnabled();
-  if (replayProtection && (seenRequests.get(replayKey) ?? 0) > now) {
+  if (replayProtection && (seenRequests.get(replayKey)?.expiresAt ?? 0) > now) {
     return invalid("Replay detected", recovered);
   }
 
@@ -365,7 +401,7 @@ export async function handleVerifyRequest(
     // Only requests from verified agents are recorded, so filling the cache
     // requires real registered agents; this check-and-set is synchronous.
     if (replayProtection) {
-      const replayError = recordRequest(replayKey, ts + MAX_AGE_MS);
+      const replayError = recordRequest(recovered, replayKey, ts + MAX_AGE_MS);
       if (replayError) return invalid(replayError, recovered);
     }
 

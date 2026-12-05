@@ -87,6 +87,14 @@ export const DEFAULT_MAX_CLOCK_SKEW_MS = 30_000;
 /** Default replay cache capacity (entries) */
 export const DEFAULT_REPLAY_CACHE_MAX_ENTRIES = 10_000;
 
+/**
+ * Default cap on live replay-cache entries held by one signer (10% of the
+ * default total), so a single agent cannot take the whole replay cache. At the
+ * default 5-minute window plus 30 s skew this allows about 3 accepted requests
+ * per second per agent.
+ */
+export const DEFAULT_REPLAY_CACHE_MAX_ENTRIES_PER_SIGNER = 1_000;
+
 /** Default cache TTL for on-chain status (1 minute) */
 export const DEFAULT_CACHE_TTL_MS = 60_000;
 

@@ -81,5 +81,6 @@ npx -p @selfxyz/agent-sdk self-agent register export --session .self/session.jso
 | `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge` |
 | `Timestamp expired or invalid`         | Timestamp over 5 min old or over 30 s ahead of the verifier's clock (`maxClockSkewMs`)            |
 | `Replay cache full`                    | More accepted requests per 5 min than `replayCacheMaxEntries` (default 10k): raise it             |
+| `Replay cache signer limit reached`    | One agent over `replayCacheMaxEntriesPerSigner` (default 1k) per 5.5 min: raise it (max = total)  |
 
 Env: `SELF_AGENT_API_BASE` (default `https://agent-api.self.xyz`). License: [BUSL-1.1](../LICENSE).

@@ -170,7 +170,7 @@ const verifier = SelfAgentVerifier.create()
 2. Validate timestamp is within allowed window
 3. Reconstruct the signed message from request data
 4. Recover the signer address from the signature (ECDSA) or verify the Ed25519 signature
-5. Reject replays (signer + signed message cache)
+5. Reject replays (signer + signed message cache, with a per-signer limit on live entries)
 6. Derive agent key: `bytes32(uint256(uint160(address)))` (or the Ed25519 pubkey)
 7. Call `registry.isVerifiedAgent(agentKey)` and `isProofFresh(agentId)` on-chain
 8. Check `registry.getProofProvider(agentId)` matches Self Protocol (default on)

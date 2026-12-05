@@ -127,10 +127,11 @@ async function signAndVerify(
   });
 }
 
-/** Verify params for a request signed by TEST_KEY at an explicit timestamp. */
+/** Verify params for a request signed by `key` (default TEST_KEY) at an explicit timestamp. */
 async function signedParamsAt(
   timestampMs: number,
   url = "/api/test",
+  key = TEST_KEY,
 ): Promise<{
   signature: string;
   timestamp: string;
@@ -146,7 +147,7 @@ async function signedParamsAt(
     canonicalizeSigningUrl(url),
     body,
   );
-  const signature = await new ethers.Wallet(TEST_KEY).signMessage(
+  const signature = await new ethers.Wallet(key).signMessage(
     ethers.getBytes(message),
   );
   return { signature, timestamp, method: "POST", url, body };
@@ -559,6 +560,254 @@ describe("SelfAgentVerifier", () => {
       assert.equal(first.valid, true, first.error);
       const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
       assert.equal(second.error, "Replay cache full");
+    });
+  });
+
+  // ── 11b. Per-signer replay cache limit ──────────────────────────────
+  describe("replay cache per-signer limit", () => {
+    const OTHER_KEY =
+      "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+
+    /** Number of live replay entries counted against TEST_KEY's signer. */
+    function testSignerCount(verifier: SelfAgentVerifier): number | undefined {
+      return (verifier as any).replaySignerCounts.get(
+        `secp256k1:${TEST_ADDRESS.toLowerCase()}`,
+      );
+    }
+
+    it("rejects a signer at its limit while other signers are still accepted", async () => {
+      const verifier = createVerifierWithMock({
+        replayCacheMaxEntries: 10,
+        replayCacheMaxEntriesPerSigner: 2,
+      });
+      const now = Date.now();
+
+      for (const path of ["/api/a", "/api/b"]) {
+        const ok = await verifier.verify(await signedParamsAt(now, path));
+        assert.equal(ok.valid, true, ok.error);
+      }
+
+      const limited = await verifier.verify(
+        await signedParamsAt(now, "/api/c"),
+      );
+      assert.equal(limited.valid, false);
+      assert.equal(limited.error, "Replay cache signer limit reached");
+      assert.equal(limited.agentAddress, TEST_ADDRESS);
+
+      // Nothing was evicted: the first signer's entries still block replays.
+      const replay = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(replay.error, "Replay detected");
+
+      const other = await verifier.verify(
+        await signedParamsAt(now, "/api/c", OTHER_KEY),
+      );
+      assert.equal(other.valid, true, other.error);
+      assert.equal((verifier as any).replayCache.size, 3);
+    });
+
+    it("accepts the signer again once its entries expire", async () => {
+      const verifier = createVerifierWithMock({
+        maxAgeMs: 1_000,
+        replayCacheMaxEntriesPerSigner: 1,
+      });
+      const old = await signedParamsAt(Date.now() - 950, "/api/old");
+      assert.equal((await verifier.verify(old)).valid, true);
+
+      const blocked = await verifier.verify(
+        await signedParamsAt(Date.now(), "/api/blocked"),
+      );
+      assert.equal(blocked.error, "Replay cache signer limit reached");
+
+      await sleep(100);
+
+      const fresh = await verifier.verify(
+        await signedParamsAt(Date.now(), "/api/fresh"),
+      );
+      assert.equal(fresh.valid, true, fresh.error);
+      assert.equal(testSignerCount(verifier), 1);
+      assert.equal((verifier as any).replayCache.size, 1);
+    });
+
+    it("drops the count of a signer whose entries were all pruned", async () => {
+      const verifier = createVerifierWithMock({
+        maxAgeMs: 1_000,
+        replayCacheMaxEntries: 1,
+      });
+      const old = await signedParamsAt(Date.now() - 950, "/api/old");
+      assert.equal((await verifier.verify(old)).valid, true);
+      assert.equal(testSignerCount(verifier), 1);
+
+      await sleep(100);
+
+      const other = await verifier.verify(
+        await signedParamsAt(Date.now(), "/api/x", OTHER_KEY),
+      );
+      assert.equal(other.valid, true, other.error);
+      assert.equal(testSignerCount(verifier), undefined);
+      assert.equal((verifier as any).replaySignerCounts.size, 1);
+    });
+
+    it("does not count requests that fail verification", async () => {
+      let verified = false;
+      let failRpc = false;
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0, replayCacheMaxEntriesPerSigner: 1 },
+        {
+          isVerifiedAgent: async () => {
+            if (failRpc) throw new Error("rpc down");
+            return verified;
+          },
+        },
+      );
+      const now = Date.now();
+
+      for (const path of ["/api/a", "/api/b", "/api/c"]) {
+        const r = await verifier.verify(await signedParamsAt(now, path));
+        assert.equal(r.error, "Agent not verified on-chain");
+      }
+      failRpc = true;
+      await assert.rejects(
+        verifier.verify(await signedParamsAt(now, "/api/d")),
+        /rpc down/,
+      );
+      assert.equal(testSignerCount(verifier), undefined);
+      assert.equal((verifier as any).replaySignerCounts.size, 0);
+
+      failRpc = false;
+      verified = true;
+      const ok = await verifier.verify(await signedParamsAt(now, "/api/e"));
+      assert.equal(ok.valid, true, ok.error);
+      const limited = await verifier.verify(
+        await signedParamsAt(now, "/api/f"),
+      );
+      assert.equal(limited.error, "Replay cache signer limit reached");
+    });
+
+    it("does not let concurrent requests from one signer exceed the limit", async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { replayCacheMaxEntriesPerSigner: 2 },
+        {
+          isVerifiedAgent: async () => {
+            await gate;
+            return true;
+          },
+        },
+      );
+      const now = Date.now();
+      const params = await Promise.all(
+        ["/a", "/b", "/c", "/d", "/e"].map((p) => signedParamsAt(now, p)),
+      );
+
+      const pending = Promise.all(params.map((p) => verifier.verify(p)));
+      // All five reached the replay check before any on-chain call returned.
+      assert.equal(testSignerCount(verifier), 2);
+      release();
+      const results = await pending;
+
+      assert.equal(results.filter((r) => r.valid).length, 2);
+      assert.equal(
+        results.filter((r) => r.error === "Replay cache signer limit reached")
+          .length,
+        3,
+      );
+      assert.equal(testSignerCount(verifier), 2);
+    });
+
+    it("builder replayCachePerSignerLimit sets the limit", async () => {
+      const verifier = SelfAgentVerifier.create()
+        .registry(FAKE_REGISTRY)
+        .rpc(FAKE_RPC)
+        .replayCachePerSignerLimit(1)
+        .build();
+      (verifier as any).registry = createMockRegistry();
+      const now = Date.now();
+
+      const first = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(first.valid, true, first.error);
+      const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
+      assert.equal(second.error, "Replay cache signer limit reached");
+    });
+
+    it("fromConfig passes replayCacheMaxEntriesPerSigner through", async () => {
+      const verifier = SelfAgentVerifier.fromConfig({
+        registryAddress: FAKE_REGISTRY,
+        rpcUrl: FAKE_RPC,
+        replayCacheMaxEntriesPerSigner: 1,
+      });
+      (verifier as any).registry = createMockRegistry();
+      const now = Date.now();
+
+      const first = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(first.valid, true, first.error);
+      const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
+      assert.equal(second.error, "Replay cache signer limit reached");
+    });
+
+    it("defaults to 1,000, or the total capacity when that is lower", () => {
+      const base = { registryAddress: FAKE_REGISTRY, rpcUrl: FAKE_RPC };
+      assert.equal(
+        (new SelfAgentVerifier(base) as any).replayCacheMaxEntriesPerSigner,
+        1_000,
+      );
+      assert.equal(
+        (new SelfAgentVerifier({ ...base, replayCacheMaxEntries: 2 }) as any)
+          .replayCacheMaxEntriesPerSigner,
+        2,
+      );
+      assert.equal(
+        (
+          new SelfAgentVerifier({
+            ...base,
+            replayCacheMaxEntries: 5,
+            replayCacheMaxEntriesPerSigner: 5,
+          }) as any
+        ).replayCacheMaxEntriesPerSigner,
+        5,
+      );
+    });
+
+    it("rejects an invalid per-signer limit with RangeError", () => {
+      const base = { registryAddress: FAKE_REGISTRY, rpcUrl: FAKE_RPC };
+      for (const n of [0, -1, 1.5, NaN, Infinity, 10_001]) {
+        assert.throws(
+          () =>
+            new SelfAgentVerifier({
+              ...base,
+              replayCacheMaxEntriesPerSigner: n,
+            }),
+          RangeError,
+          `limit ${n}`,
+        );
+      }
+      assert.throws(
+        () =>
+          new SelfAgentVerifier({
+            ...base,
+            replayCacheMaxEntries: 10,
+            replayCacheMaxEntriesPerSigner: 11,
+          }),
+        RangeError,
+      );
+      assert.throws(
+        () =>
+          SelfAgentVerifier.create()
+            .registry(FAKE_REGISTRY)
+            .rpc(FAKE_RPC)
+            .replayCachePerSignerLimit(0)
+            .build(),
+        RangeError,
+      );
+      assert.throws(
+        () =>
+          SelfAgentVerifier.fromConfig({
+            ...base,
+            replayCacheMaxEntries: 100,
+            replayCacheMaxEntriesPerSigner: 101,
+          }),
+        RangeError,
+      );
     });
   });
 
