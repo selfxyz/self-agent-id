@@ -18,6 +18,7 @@ vi.mock("node:dns/promises", () => ({ lookup: lookupMock }));
 const {
   createPinnedLookup,
   fetchValidatedTarget,
+  isBlockedAddress,
   validateAuthenticatedFetchUrl,
 } = await import("./egress.js");
 
@@ -148,6 +149,73 @@ describe("mcp egress policy", () => {
     expect(
       (await validateAuthenticatedFetchUrl("https://api.example.com/")).ok,
     ).toBe(false);
+  });
+
+  // IPv4-translated addresses (::ffff:0:a.b.c.d, RFC 6145 / RFC 2765) are a
+  // separate /96 from IPv4-mapped (::ffff:a.b.c.d), which BlockList already
+  // normalizes to IPv4.
+  describe("IPv4-translated range ::ffff:0:0:0/96", () => {
+    const TRANSLATED = [
+      "::ffff:0:a00:1",
+      "::ffff:0:7f00:1",
+      "::ffff:0:c0a8:101",
+    ];
+
+    it.each(TRANSLATED)("isBlockedAddress(%s) is true", (address) => {
+      expect(isBlockedAddress(address)).toBe(true);
+    });
+
+    it("blocks the dotted-quad spelling too", () => {
+      expect(isBlockedAddress("::ffff:0:10.0.0.1")).toBe(true);
+    });
+
+    it.each(TRANSLATED)("blocks the literal [%s] without DNS", async (ip) => {
+      const result = await validateAuthenticatedFetchUrl(`http://[${ip}]/`);
+      expect(result.ok).toBe(false);
+      expect(lookupMock).not.toHaveBeenCalled();
+    });
+
+    it.each(TRANSLATED)("blocks a hostname resolving to %s", async (ip) => {
+      lookupMock.mockResolvedValueOnce([{ address: ip, family: 6 }]);
+      const result = await validateAuthenticatedFetchUrl(
+        "https://xlat.example.com/",
+      );
+      expect(result.ok).toBe(false);
+      expect(lookupMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves public IPv6 and public IPv4-mapped addresses allowed", async () => {
+      expect(isBlockedAddress("2606:4700::1111")).toBe(false);
+      expect(isBlockedAddress("::ffff:808:808")).toBe(false);
+      expect(isBlockedAddress("::ffff:8.8.8.8")).toBe(false);
+      // Private IPv4-mapped addresses stay blocked.
+      expect(isBlockedAddress("::ffff:a00:1")).toBe(true);
+
+      await expect(
+        validateAuthenticatedFetchUrl("http://[::ffff:8.8.8.8]/"),
+      ).resolves.toMatchObject({ ok: true });
+      lookupMock.mockResolvedValueOnce([
+        { address: "2606:4700::1111", family: 6 },
+      ]);
+      await expect(
+        validateAuthenticatedFetchUrl("https://v6.example.com/"),
+      ).resolves.toMatchObject({ ok: true });
+    });
+
+    it("allows them with the private-network override", async () => {
+      vi.stubEnv("MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS", "true");
+      for (const ip of TRANSLATED) {
+        await expect(
+          validateAuthenticatedFetchUrl(`http://[${ip}]/`),
+        ).resolves.toMatchObject({ ok: true });
+      }
+      lookupMock.mockResolvedValueOnce([
+        { address: "::ffff:0:a00:1", family: 6 },
+      ]);
+      await expect(
+        validateAuthenticatedFetchUrl("https://xlat.example.com/"),
+      ).resolves.toMatchObject({ ok: true });
+    });
   });
 });
 
