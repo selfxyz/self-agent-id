@@ -10,6 +10,7 @@
 import { NextRequest } from "next/server";
 import { readTextCapped } from "@/lib/agent-api-helpers";
 import { disclosed } from "@/lib/agent-read";
+import { isOfacClear } from "@/lib/ofac";
 import type { McpConfig } from "./config";
 
 /**
@@ -76,7 +77,7 @@ export function formatCredentialsSummary(
   const parts: string[] = ["Verified human"];
   const age = Number(credentials.olderThan ?? 0);
   if (age > 0) parts.push(`${age}+`);
-  if (credentials.ofac?.[0] === true) parts.push("OFAC clear");
+  if (isOfacClear(credentials.ofac)) parts.push("OFAC clear");
   const nationality = disclosed(credentials.nationality);
   if (nationality) parts.push(`nationality: ${nationality}`);
   return parts.join(", ");

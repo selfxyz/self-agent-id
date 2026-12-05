@@ -108,6 +108,29 @@ export function disclosed(value: string | undefined | null): string | null {
   return v;
 }
 
+/**
+ * Whether stored credentials show a passed OFAC screening.
+ *
+ * Self Hub V2 reports `bool[3] ofac` (`true` = no sanctions match):
+ * `ofac[0]` document (passport) number, only computed for e-passports and
+ * always `false` for EU ID cards, Aadhaar and KYC documents; `ofac[1]` name
+ * and date of birth; `ofac[2]` name and year of birth, both computed for every
+ * document type. With OFAC enabled the hub rejects any proof whose checks for
+ * that document type are not all `true`.
+ *
+ * Requires both name-based checks. `ofac[0]` is not consulted because the
+ * document type is not stored on-chain, so requiring it would reject every
+ * ID card, Aadhaar and KYC holder. Mirrors `isOfacClear` in the SDK.
+ *
+ * @param ofac - The `ofac` flags from `getAgentCredentials` (missing → `false`).
+ * @returns True only when both name-based OFAC checks passed.
+ */
+export function isOfacClear(
+  ofac: readonly boolean[] | null | undefined,
+): boolean {
+  return ofac?.[1] === true && ofac?.[2] === true;
+}
+
 /** Credential fields used by the one-line summary. */
 interface Credentials {
   nationality?: string;
@@ -132,7 +155,7 @@ export function formatCredentialsSummary(
   const parts: string[] = ["Verified human"];
   const age = Number(credentials.olderThan ?? 0);
   if (age > 0) parts.push(`${age}+`);
-  if (credentials.ofac?.[0] === true) parts.push("OFAC clear");
+  if (isOfacClear(credentials.ofac)) parts.push("OFAC clear");
   const nationality = disclosed(credentials.nationality);
   if (nationality) parts.push(`nationality: ${nationality}`);
   return parts.join(", ");

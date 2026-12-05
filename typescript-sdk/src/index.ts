@@ -30,6 +30,7 @@ export type {
   VerifierFromConfig,
 } from "./SelfAgentVerifier";
 
+export { isOfacClear } from "./ofac";
 export { isProofExpiringSoon, EXPIRY_WARNING_THRESHOLD_SECS } from "./types";
 export { computeSigningMessage } from "./signing";
 export type { VerifyResult } from "./types";

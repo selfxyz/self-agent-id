@@ -68,7 +68,7 @@ function createMockRegistry(
         gender: "M",
         expiryDate: "2030-01-01",
         olderThan: 30n,
-        ofac: [true, false, false],
+        ofac: [true, true, true],
       })),
     isProofFresh: overrides.isProofFresh ?? (async () => true),
     proofExpiresAt: overrides.proofExpiresAt ?? (async () => 0n),
@@ -404,7 +404,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 16n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );
@@ -434,7 +434,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 21n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );
@@ -470,6 +470,41 @@ describe("SelfAgentVerifier", () => {
       assert.match(result.error!, /OFAC/);
     });
 
+    // ── 16b. OFAC required: flag layouts per document type ─────────────
+
+    for (const [label, ofac, expected] of [
+      ["passport", [true, true, true], true],
+      ["EU ID card", [false, true, true], true],
+      ["Aadhaar", [false, true, true], true],
+      ["KYC document", [false, true, true], true],
+      ["document-number check only", [true, false, false], false],
+      ["name and year-of-birth check failed", [false, true, false], false],
+    ] as const) {
+      it(`OFAC required: ${expected ? "accepts" : "rejects"} ${label} flags`, async () => {
+        const verifier = createVerifierWithMock(
+          { requireOFACPassed: true, includeCredentials: true },
+          {
+            getAgentCredentials: async () => ({
+              issuingState: "US",
+              name: ["Test"],
+              idNumber: "",
+              nationality: "US",
+              dateOfBirth: "1990-01-01",
+              gender: "M",
+              expiryDate: "2030-01-01",
+              olderThan: 30n,
+              ofac: [...ofac],
+            }),
+          },
+        );
+
+        const result = await signAndVerify(verifier);
+
+        assert.equal(result.valid, expected);
+        if (!expected) assert.match(result.error!, /OFAC/);
+      });
+    }
+
     // ── 17. Nationality not in allowed list ───────────────────────────
 
     it("rejects when nationality is not in the allowed list", async () => {
@@ -485,7 +520,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 30n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );
@@ -511,7 +546,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 30n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );

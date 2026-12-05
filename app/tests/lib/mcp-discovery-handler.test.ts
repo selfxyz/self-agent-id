@@ -116,7 +116,11 @@ describe("mcp discovery handlers", () => {
       reply(200, {
         agentId: 4,
         isVerified: true,
-        credentials: { nationality: "\0\0\0", olderThan: 18, ofac: [true] },
+        credentials: {
+          nationality: "\0\0\0",
+          olderThan: 18,
+          ofac: [true, true, true],
+        },
       }),
     );
     const out = JSON.parse(
@@ -183,5 +187,19 @@ describe("mcp utils", () => {
     expect(formatCredentialsSummary({ nationality: "GBR\0" }, true)).toBe(
       "Verified human, nationality: GBR",
     );
+  });
+
+  it("reports OFAC clear from the name-based checks for every document type", () => {
+    for (const ofac of [
+      [true, true, true],
+      [false, true, true],
+    ]) {
+      expect(formatCredentialsSummary({ ofac }, true)).toBe(
+        "Verified human, OFAC clear",
+      );
+    }
+    for (const ofac of [[true, false, false], [false, true, false], [true]]) {
+      expect(formatCredentialsSummary({ ofac }, true)).toBe("Verified human");
+    }
   });
 });

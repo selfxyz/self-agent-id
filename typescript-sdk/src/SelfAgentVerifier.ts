@@ -28,6 +28,7 @@ import {
   CHAIN_IDS,
 } from "./constants";
 import type { NetworkName } from "./constants";
+import { isOfacClear } from "./ofac";
 import { canonicalizeSigningUrl, computeSigningMessage } from "./signing";
 import type { VerifyResult } from "./types";
 import { isProofExpiringSoon } from "./types";
@@ -803,7 +804,7 @@ export class SelfAgentVerifier {
         };
       }
 
-      if (this.requireOFACPassed && !credentials.ofac?.[0]) {
+      if (this.requireOFACPassed && !isOfacClear(credentials.ofac)) {
         return {
           valid: false,
           agentAddress: signerAddress,
