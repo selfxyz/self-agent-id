@@ -21,6 +21,8 @@ if (!ed.hashes.sha512) {
 import {
   HEADERS,
   DEFAULT_MAX_AGE_MS,
+  DEFAULT_MAX_CLOCK_SKEW_MS,
+  DEFAULT_REPLAY_CACHE_MAX_ENTRIES,
   DEFAULT_CACHE_TTL_MS,
   NETWORKS,
   DEFAULT_NETWORK,
@@ -44,6 +46,11 @@ export interface VerifierConfig {
   rpcUrl?: string;
   /** Max age for signed timestamps (default: 5 min) */
   maxAgeMs?: number;
+  /**
+   * How far a signed timestamp may be ahead of the verifier's clock
+   * (default: 30 s). Timestamps further in the future are rejected.
+   */
+  maxClockSkewMs?: number;
   /** TTL for on-chain status cache (default: 1 min) */
   cacheTtlMs?: number;
   /** Max agents allowed per human (default: 1 = sybil resistant). Set to 0 to disable. */
@@ -62,11 +69,20 @@ export interface VerifierConfig {
    */
   requireSelfProvider?: boolean;
   /**
-   * Reject duplicate signatures within the validity window (default: true).
-   * Uses an in-memory replay cache per process.
+   * Accept each signed request at most once within its validity window
+   * (default: true). Uses an in-memory replay cache per verifier instance,
+   * keyed on the signer (recovered address, or Ed25519 public key) and the
+   * signed message hash, so every encoding of one signature counts once.
    */
   enableReplayProtection?: boolean;
-  /** Max replay cache entries before pruning (default: 10k) */
+  /**
+   * Replay cache capacity (default: 10k). Only accepted requests stay in the
+   * cache, each for at most `maxAgeMs + maxClockSkewMs` after it was received.
+   * When the cache is full of unexpired entries, new requests are rejected
+   * with "Replay cache full" rather than evicting live entries, so size it
+   * above the peak number of accepted requests per `maxAgeMs + maxClockSkewMs`
+   * window (the default covers about 30 requests/s with the 5-minute window).
+   */
   replayCacheMaxEntries?: number;
   /** Minimum age for agent's human (credential check, default: disabled). Requires `includeCredentials`. */
   minimumAge?: number;
@@ -106,7 +122,11 @@ export interface VerifierFromConfig {
   rateLimit?: RateLimitConfig;
   /** Replay protection (default true) */
   replayProtection?: boolean;
+  /** Replay cache capacity (see `VerifierConfig.replayCacheMaxEntries`) */
+  replayCacheMaxEntries?: number;
   maxAgeMs?: number;
+  /** Allowed future clock skew (see `VerifierConfig.maxClockSkewMs`) */
+  maxClockSkewMs?: number;
   cacheTtlMs?: number;
 }
 
@@ -186,9 +206,18 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-/** Replay-cache entry; `expiresAt` is the signed timestamp + maxAgeMs. */
+/**
+ * Replay-cache entry. `expiresAt` is the signed timestamp + maxAgeMs, the last
+ * millisecond at which `verify()` still accepts that timestamp.
+ */
 interface ReplayEntry {
   expiresAt: number;
+}
+
+/** A replay-cache slot held by an in-flight `verify()` call. */
+interface ReplayReservation {
+  key: string;
+  entry: ReplayEntry;
 }
 
 // ── Rate limiter: sliding window, keyed by agent address ────────────────────
@@ -271,6 +300,7 @@ export class VerifierBuilder {
   private _registryAddress?: string;
   private _rpcUrl?: string;
   private _maxAgeMs?: number;
+  private _maxClockSkewMs?: number;
   private _cacheTtlMs?: number;
   private _maxAgentsPerHuman?: number;
   private _includeCredentials?: boolean;
@@ -412,6 +442,17 @@ export class VerifierBuilder {
   }
 
   /**
+   * Set how far a signed timestamp may be ahead of the verifier's clock.
+   *
+   * @param ms - Allowance in milliseconds (default 30 seconds).
+   * @returns This builder.
+   */
+  maxClockSkew(ms: number): this {
+    this._maxClockSkewMs = ms;
+    return this;
+  }
+
+  /**
    * Set the on-chain status cache TTL.
    *
    * @param ms - TTL in milliseconds (default 1 minute).
@@ -439,6 +480,7 @@ export class VerifierBuilder {
       registryAddress: this._registryAddress,
       rpcUrl: this._rpcUrl,
       maxAgeMs: this._maxAgeMs,
+      maxClockSkewMs: this._maxClockSkewMs,
       cacheTtlMs: this._cacheTtlMs,
       maxAgentsPerHuman: this._maxAgentsPerHuman,
       includeCredentials:
@@ -460,7 +502,8 @@ export class VerifierBuilder {
  *
  * Checks, in order: timestamp freshness, signature (ECDSA recovery or Ed25519),
  * replay, on-chain registration, proof freshness, Self proof provider, sybil
- * limit, credential requirements, rate limit.
+ * limit, credential requirements, rate limit. Each signed request is accepted
+ * at most once per verifier instance while its timestamp is valid.
  *
  * The signer address is RECOVERED from the signature, never trusted from headers,
  * so you can't claim to be an agent without holding its private key.
@@ -477,6 +520,7 @@ export class VerifierBuilder {
 export class SelfAgentVerifier {
   private registry: TypedRegistryContract;
   private maxAgeMs: number;
+  private maxClockSkewMs: number;
   private cacheTtlMs: number;
   private maxAgentsPerHuman: number;
   private includeCredentials: boolean;
@@ -506,12 +550,14 @@ export class SelfAgentVerifier {
       provider,
     );
     this.maxAgeMs = config.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+    this.maxClockSkewMs = config.maxClockSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
     this.cacheTtlMs = config.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.maxAgentsPerHuman = config.maxAgentsPerHuman ?? 1;
     this.includeCredentials = config.includeCredentials ?? false;
     this.requireSelfProvider = config.requireSelfProvider ?? true;
     this.enableReplayProtection = config.enableReplayProtection ?? true;
-    this.replayCacheMaxEntries = config.replayCacheMaxEntries ?? 10_000;
+    this.replayCacheMaxEntries =
+      config.replayCacheMaxEntries ?? DEFAULT_REPLAY_CACHE_MAX_ENTRIES;
     this.minimumAge = config.minimumAge;
     this.requireOFACPassed = config.requireOFACPassed ?? false;
     this.allowedNationalities = config.allowedNationalities;
@@ -547,11 +593,13 @@ export class SelfAgentVerifier {
       registryAddress: cfg.registryAddress,
       rpcUrl: cfg.rpcUrl,
       maxAgeMs: cfg.maxAgeMs,
+      maxClockSkewMs: cfg.maxClockSkewMs,
       cacheTtlMs: cfg.cacheTtlMs,
       maxAgentsPerHuman: cfg.sybilLimit,
       includeCredentials: needsCredentials || undefined,
       requireSelfProvider: cfg.requireSelfProvider,
       enableReplayProtection: cfg.replayProtection,
+      replayCacheMaxEntries: cfg.replayCacheMaxEntries,
       minimumAge: cfg.requireAge,
       requireOFACPassed: cfg.requireOFAC,
       allowedNationalities: cfg.requireNationality,
@@ -597,9 +645,14 @@ export class SelfAgentVerifier {
       nullifier: 0n,
     };
 
-    // 1. Timestamp freshness
+    // 1. Timestamp freshness: at most maxAgeMs old, at most maxClockSkewMs ahead.
     const ts = parseInt(timestamp, 10);
-    if (isNaN(ts) || Math.abs(Date.now() - ts) > this.maxAgeMs) {
+    const nowMs = Date.now();
+    if (
+      isNaN(ts) ||
+      nowMs - ts > this.maxAgeMs ||
+      ts - nowMs > this.maxClockSkewMs
+    ) {
       return { ...empty, error: "Timestamp expired or invalid" };
     }
 
@@ -614,6 +667,7 @@ export class SelfAgentVerifier {
 
     let signerAddress: string;
     let agentKey: string;
+    let replayKey: string;
 
     if (keytype === "ed25519") {
       // 3a. Ed25519: verify against the supplied public key.
@@ -641,6 +695,7 @@ export class SelfAgentVerifier {
       const pubkeyBytes = ethers.getBytes(params.agentKey);
       const hash = ethers.keccak256(pubkeyBytes);
       signerAddress = ethers.getAddress("0x" + hash.slice(-40));
+      replayKey = `ed25519:${ethers.hexlify(pubkeyBytes)}:${message.toLowerCase()}`;
     } else {
       // 3b. secp256k1: recover the signer address from the signature.
       try {
@@ -653,21 +708,55 @@ export class SelfAgentVerifier {
       }
 
       agentKey = ethers.zeroPadValue(signerAddress, 32);
+      replayKey = `secp256k1:${signerAddress.toLowerCase()}:${message.toLowerCase()}`;
     }
 
-    // 4. Replay cache check (after signature validity to avoid cache poisoning)
+    // 4. Replay: reserve the slot for this signer + signed message.
+    //    - Keyed on the signer and the message hash, not the signature bytes,
+    //      so every encoding of one signature maps to the same entry.
+    //    - Reserved only after the signature verified, so a request can only
+    //      occupy the slot of a message its own key signed.
+    //    - Reserved synchronously before the on-chain calls, so concurrent
+    //      duplicates are rejected while the first one is in flight.
+    //    - Released if any later check fails or throws; only accepted requests
+    //      keep their entry.
+    let reservation: ReplayReservation | null = null;
     if (this.enableReplayProtection) {
-      const replayError = this.checkAndRecordReplay(signature, message, ts);
-      if (replayError) {
+      const reserved = this.reserveReplay(replayKey, ts);
+      if (typeof reserved === "string") {
         return {
           ...empty,
           agentAddress: signerAddress,
           agentKey,
-          error: replayError,
+          error: reserved,
         };
       }
+      reservation = reserved;
     }
 
+    let accepted = false;
+    try {
+      const result = await this.checkAgent(signerAddress, agentKey);
+      accepted = result.valid;
+      return result;
+    } finally {
+      if (reservation && !accepted) this.releaseReplay(reservation);
+    }
+  }
+
+  /**
+   * Run the on-chain, provider, sybil, credential and rate-limit checks
+   * (steps 5-11 of `verify()`) for an authenticated signer.
+   *
+   * @param signerAddress - Address recovered (or derived) from the signature.
+   * @param agentKey - bytes32 agent key for the registry lookups.
+   * @returns The verification result.
+   * @throws If an on-chain status RPC call fails.
+   */
+  private async checkAgent(
+    signerAddress: string,
+    agentKey: string,
+  ): Promise<VerificationResult> {
     // 5. On-chain status (cached)
     const {
       isVerified,
@@ -1032,53 +1121,57 @@ export class SelfAgentVerifier {
   }
 
   /**
-   * Reject a signature seen before within its validity window, else record it.
+   * Reserve the replay-cache slot for a signed request.
    *
-   * @param signature - Request signature.
-   * @param message - Signed message hash.
-   * @param ts - Signed timestamp (ms); the entry lives until `ts + maxAgeMs`.
-   * @returns "Replay detected", or null if new.
+   * Synchronous, so the check and the insert cannot interleave with another
+   * `verify()` call. Expired entries are pruned when the cache is full; live
+   * entries are never evicted, and the request is rejected instead.
+   *
+   * @param key - Signer + signed message hash.
+   * @param ts - Signed timestamp (ms); the entry lives through `ts + maxAgeMs`.
+   * @returns The reservation, "Replay detected" if the slot is taken, or
+   *   "Replay cache full" if no slot is free.
    */
-  private checkAndRecordReplay(
-    signature: string,
-    message: string,
-    ts: number,
-  ): string | null {
+  private reserveReplay(key: string, ts: number): ReplayReservation | string {
     const now = Date.now();
-    this.pruneReplayCache(now);
-
-    const key = `${signature.toLowerCase()}:${message.toLowerCase()}`;
     const existing = this.replayCache.get(key);
-    if (existing && existing.expiresAt > now) {
+    if (existing && existing.expiresAt >= now) {
       return "Replay detected";
     }
 
-    const expiresAt = ts + this.maxAgeMs;
-    this.replayCache.set(key, { expiresAt });
-    return null;
+    if (this.replayCache.size >= this.replayCacheMaxEntries) {
+      this.pruneReplayCache(now);
+      if (this.replayCache.size >= this.replayCacheMaxEntries) {
+        return "Replay cache full";
+      }
+    }
+
+    const entry: ReplayEntry = { expiresAt: ts + this.maxAgeMs };
+    this.replayCache.set(key, entry);
+    return { key, entry };
   }
 
   /**
-   * Drop expired replay entries, then the soonest-expiring ones if still over the size cap.
+   * Free a reserved replay slot for a request that was not accepted.
+   *
+   * @param reservation - The slot returned by `reserveReplay`.
+   */
+  private releaseReplay(reservation: ReplayReservation): void {
+    if (this.replayCache.get(reservation.key) === reservation.entry) {
+      this.replayCache.delete(reservation.key);
+    }
+  }
+
+  /**
+   * Drop replay entries whose signed timestamp is no longer accepted.
    *
    * @param now - Current time in ms.
    */
   private pruneReplayCache(now: number): void {
     for (const [key, entry] of this.replayCache) {
-      if (entry.expiresAt <= now) {
+      if (entry.expiresAt < now) {
         this.replayCache.delete(key);
       }
-    }
-
-    if (this.replayCache.size <= this.replayCacheMaxEntries) return;
-
-    // Drop oldest-ish entries by earliest expiration first.
-    const overflow = this.replayCache.size - this.replayCacheMaxEntries;
-    const sorted = [...this.replayCache.entries()].sort(
-      (a, b) => a[1].expiresAt - b[1].expiresAt,
-    );
-    for (let i = 0; i < overflow; i++) {
-      this.replayCache.delete(sorted[i][0]);
     }
   }
 

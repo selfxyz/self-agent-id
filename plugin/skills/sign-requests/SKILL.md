@@ -174,7 +174,9 @@ The timestamp-based replay protection works as follows:
 
 - **Millisecond precision.** Timestamps use millisecond precision (not seconds) to reduce the collision window for concurrent requests from the same agent.
 
-- **Replay cache.** A signed request can be resent unchanged within the freshness window, so `SelfAgentVerifier` also remembers seen signatures and rejects repeats (replay protection is on by default). The cache is in memory per verifier instance; services running several instances that need strict at-most-once delivery should share a replay store or use idempotency keys.
+- **Future skew.** `SelfAgentVerifier` accepts timestamps at most 30 seconds ahead of its own clock (`maxClockSkewMs`), so a signed request cannot stay valid longer than the freshness window.
+
+- **Replay cache.** A signed request can be resent unchanged within the freshness window, so `SelfAgentVerifier` also accepts each signer + signed message only once (replay protection is on by default). Entries are keyed on the recovered signer (or Ed25519 public key) and the message hash, not the signature bytes, so a different encoding of the same signature is still a repeat. Only accepted requests are kept; when the cache is full of unexpired entries the verifier rejects new requests with `Replay cache full` instead of forgetting live ones, so set `replayCacheMaxEntries` (default 10,000) above the peak number of accepted requests per freshness window. The cache is in memory per verifier instance; services running several instances that need strict at-most-once delivery should share a replay store or use idempotency keys.
 
 ## Ed25519 Signing
 

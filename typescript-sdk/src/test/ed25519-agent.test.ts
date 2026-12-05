@@ -217,6 +217,50 @@ describe("SelfAgentVerifier Ed25519 path", () => {
     assert.equal(result.agentKey, agent.agentKey);
   });
 
+  it("should accept an Ed25519 request only once per key and message", async () => {
+    const agent = new Ed25519Agent({
+      privateKey: TEST_KEY_HEX,
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+    });
+    const headers = await agent.signRequest("GET", "/api/test");
+
+    const verifier = new SelfAgentVerifier({
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+      requireSelfProvider: false,
+    });
+    (verifier as unknown as { registry: unknown }).registry = {
+      isVerifiedAgent: async () => true,
+      getAgentId: async () => 1n,
+      isProofFresh: async () => true,
+      proofExpiresAt: async () => 0n,
+      getHumanNullifier: async () => 1n,
+      getAgentCountForHuman: async () => 1n,
+    };
+    const params = {
+      signature: headers[HEADERS.SIGNATURE],
+      timestamp: headers[HEADERS.TIMESTAMP],
+      method: "GET",
+      url: "/api/test",
+      keytype: "ed25519",
+      agentKey: headers[HEADERS.KEY],
+    };
+
+    const first = await verifier.verify(params);
+    assert.equal(first.valid, true, first.error);
+
+    const second = await verifier.verify(params);
+    assert.equal(second.valid, false);
+    assert.equal(second.error, "Replay detected");
+
+    // Same key in a different hex case is the same key.
+    const upperKey = "0x" + headers[HEADERS.KEY].slice(2).toUpperCase();
+    const third = await verifier.verify({ ...params, agentKey: upperKey });
+    assert.equal(third.valid, false);
+    assert.equal(third.error, "Replay detected");
+  });
+
   it("should reject Ed25519 request without agentKey", async () => {
     const verifier = new SelfAgentVerifier({
       rpcUrl: "http://localhost:1",

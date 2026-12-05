@@ -79,6 +79,7 @@ npx -p @selfxyz/agent-sdk self-agent register export --session .self/session.jso
 | `Human has N agents (max 1)`           | `.sybilLimit(0)` or a higher number                                                               |
 | `Agent not verified on-chain` on POSTs | Body bytes changed: verify `req.rawBody`, not re-serialized JSON                                  |
 | `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge` |
-| `Timestamp expired or invalid`         | Clock skew over 5 min                                                                             |
+| `Timestamp expired or invalid`         | Timestamp over 5 min old or over 30 s ahead of the verifier's clock (`maxClockSkewMs`)            |
+| `Replay cache full`                    | More accepted requests per 5 min than `replayCacheMaxEntries` (default 10k): raise it             |
 
 Env: `SELF_AGENT_API_BASE` (default `https://agent-api.self.xyz`). License: [BUSL-1.1](../LICENSE).

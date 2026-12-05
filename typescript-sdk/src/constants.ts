@@ -81,6 +81,12 @@ export const DEFAULT_RPC_URL = NETWORKS.mainnet.rpcUrl;
 /** Default signature validity window (5 minutes) */
 export const DEFAULT_MAX_AGE_MS = 5 * 60 * 1000;
 
+/** Default allowance for signed timestamps ahead of the verifier's clock (30 seconds) */
+export const DEFAULT_MAX_CLOCK_SKEW_MS = 30_000;
+
+/** Default replay cache capacity (entries) */
+export const DEFAULT_REPLAY_CACHE_MAX_ENTRIES = 10_000;
+
 /** Default cache TTL for on-chain status (1 minute) */
 export const DEFAULT_CACHE_TTL_MS = 60_000;
 

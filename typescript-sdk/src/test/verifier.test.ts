@@ -16,6 +16,7 @@ import {
 } from "../SelfAgentVerifier";
 import { SelfAgent } from "../SelfAgent";
 import { HEADERS, REAUTH_BASE_URL, REGISTRY_ABI } from "../constants";
+import { canonicalizeSigningUrl, computeSigningMessage } from "../signing";
 
 // ---------------------------------------------------------------------------
 // Test constants
@@ -126,6 +127,50 @@ async function signAndVerify(
   });
 }
 
+/** Verify params for a request signed by TEST_KEY at an explicit timestamp. */
+async function signedParamsAt(
+  timestampMs: number,
+  url = "/api/test",
+): Promise<{
+  signature: string;
+  timestamp: string;
+  method: string;
+  url: string;
+  body: string;
+}> {
+  const timestamp = String(timestampMs);
+  const body = '{"data":true}';
+  const message = computeSigningMessage(
+    timestamp,
+    "POST",
+    canonicalizeSigningUrl(url),
+    body,
+  );
+  const signature = await new ethers.Wallet(TEST_KEY).signMessage(
+    ethers.getBytes(message),
+  );
+  return { signature, timestamp, method: "POST", url, body };
+}
+
+/**
+ * The three accepted encodings of one secp256k1 signature: 65 bytes with
+ * v = 27/28, 65 bytes with v = 0/1, and 64-byte EIP-2098 compact.
+ */
+function signatureEncodings(signature: string): string[] {
+  const sig = ethers.Signature.from(signature);
+  const yParityByte = sig.yParity === 0 ? "00" : "01";
+  return [
+    sig.serialized,
+    sig.r + sig.s.slice(2) + yParityByte,
+    sig.compactSerialized,
+  ];
+}
+
+/** Resolve after `ms` milliseconds. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -176,6 +221,43 @@ describe("SelfAgentVerifier", () => {
 
       assert.equal(result.valid, false);
       assert.equal(result.error, "Timestamp expired or invalid");
+    });
+
+    it("rejects a correctly signed timestamp beyond the 30 s future skew", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now() + 2 * 60 * 1000);
+
+      const result = await verifier.verify(params);
+
+      assert.equal(result.valid, false);
+      assert.equal(result.error, "Timestamp expired or invalid");
+    });
+
+    it("accepts a timestamp slightly ahead of the verifier's clock", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now() + 10_000);
+
+      const result = await verifier.verify(params);
+
+      assert.equal(result.valid, true, result.error);
+    });
+
+    it("applies a configured maxClockSkewMs", async () => {
+      const strict = createVerifierWithMock({ maxClockSkewMs: 1_000 });
+      const lenient = SelfAgentVerifier.create()
+        .registry(FAKE_REGISTRY)
+        .rpc(FAKE_RPC)
+        .maxClockSkew(60_000)
+        .build();
+      (lenient as any).registry = createMockRegistry();
+      const params = await signedParamsAt(Date.now() + 45_000);
+
+      const rejected = await strict.verify(params);
+      assert.equal(rejected.valid, false);
+      assert.equal(rejected.error, "Timestamp expired or invalid");
+
+      const accepted = await lenient.verify(params);
+      assert.equal(accepted.valid, true, accepted.error);
     });
   });
 
@@ -347,6 +429,136 @@ describe("SelfAgentVerifier", () => {
       });
       assert.equal(goodResult.valid, true);
       assert.equal(goodResult.error, undefined);
+    });
+
+    it("accepts one signature only once across its encodings", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now());
+      const encodings = signatureEncodings(params.signature);
+      assert.equal(new Set(encodings).size, 3);
+
+      const results = [];
+      for (const signature of encodings) {
+        results.push(await verifier.verify({ ...params, signature }));
+      }
+
+      assert.equal(results.filter((r) => r.valid).length, 1);
+      assert.equal(results[0].valid, true);
+      for (const r of results.slice(1)) {
+        assert.equal(r.error, "Replay detected");
+        assert.equal(r.agentAddress, TEST_ADDRESS);
+      }
+    });
+
+    it("rejects a concurrent duplicate while the first is in flight", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now());
+      const [compact] = signatureEncodings(params.signature).slice(2);
+
+      const results = await Promise.all([
+        verifier.verify(params),
+        verifier.verify({ ...params, signature: compact }),
+      ]);
+
+      assert.equal(results.filter((r) => r.valid).length, 1);
+      assert.equal(
+        results.filter((r) => r.error === "Replay detected").length,
+        1,
+      );
+    });
+
+    it("keeps no entry for a request that fails a later check", async () => {
+      let verified = false;
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        { isVerifiedAgent: async () => verified },
+      );
+      const params = await signedParamsAt(Date.now());
+
+      const first = await verifier.verify(params);
+      assert.equal(first.valid, false);
+      assert.equal(first.error, "Agent not verified on-chain");
+
+      verified = true;
+      const second = await verifier.verify(params);
+      assert.equal(second.valid, true, second.error);
+
+      const third = await verifier.verify(params);
+      assert.equal(third.error, "Replay detected");
+    });
+
+    it("keeps no entry for a request whose on-chain lookup throws", async () => {
+      let failRpc = true;
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            if (failRpc) throw new Error("rpc down");
+            return true;
+          },
+        },
+      );
+      const params = await signedParamsAt(Date.now());
+
+      await assert.rejects(verifier.verify(params), /rpc down/);
+
+      failRpc = false;
+      const retry = await verifier.verify(params);
+      assert.equal(retry.valid, true, retry.error);
+    });
+
+    it("rejects new requests when the cache is full of live entries", async () => {
+      const verifier = createVerifierWithMock({ replayCacheMaxEntries: 2 });
+      const now = Date.now();
+      const a = await signedParamsAt(now, "/api/a");
+      const b = await signedParamsAt(now, "/api/b");
+      const c = await signedParamsAt(now, "/api/c");
+
+      assert.equal((await verifier.verify(a)).valid, true);
+      assert.equal((await verifier.verify(b)).valid, true);
+
+      const full = await verifier.verify(c);
+      assert.equal(full.valid, false);
+      assert.equal(full.error, "Replay cache full");
+
+      // Live entries were kept: earlier requests are still rejected.
+      for (const signature of signatureEncodings(a.signature)) {
+        const again = await verifier.verify({ ...a, signature });
+        assert.equal(again.valid, false);
+        assert.equal(again.error, "Replay detected");
+      }
+      const againB = await verifier.verify(b);
+      assert.equal(againB.error, "Replay detected");
+    });
+
+    it("prunes expired entries to make room", async () => {
+      const verifier = createVerifierWithMock({
+        replayCacheMaxEntries: 1,
+        maxAgeMs: 1_000,
+      });
+      const old = await signedParamsAt(Date.now() - 950, "/api/old");
+      assert.equal((await verifier.verify(old)).valid, true);
+
+      await sleep(100);
+
+      const fresh = await signedParamsAt(Date.now(), "/api/fresh");
+      const result = await verifier.verify(fresh);
+      assert.equal(result.valid, true, result.error);
+    });
+
+    it("fromConfig passes replayCacheMaxEntries through", async () => {
+      const verifier = SelfAgentVerifier.fromConfig({
+        registryAddress: FAKE_REGISTRY,
+        rpcUrl: FAKE_RPC,
+        replayCacheMaxEntries: 1,
+      });
+      (verifier as any).registry = createMockRegistry();
+      const now = Date.now();
+
+      const first = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(first.valid, true, first.error);
+      const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
+      assert.equal(second.error, "Replay cache full");
     });
   });
 
