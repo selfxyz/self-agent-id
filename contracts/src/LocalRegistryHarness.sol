@@ -13,12 +13,17 @@ contract LocalRegistryHarness {
     mapping(bytes32 => uint256) private _agentIdByKey;
     /// @dev Tracks whether each agent ID was last set as verified (test-only freshness stand-in)
     mapping(uint256 => bool) private _freshByAgentId;
+    /// @dev Tracks whether each nonzero agent ID has ever been set via setAgent (test-only human-proof stand-in)
+    mapping(uint256 => bool) private _hasProofByAgentId;
 
     /// @notice Set an agent's verification state and ID (test-only)
     function setAgent(bytes32 agentKey, uint256 agentId, bool isVerified) external {
         _verified[agentKey] = isVerified;
         _agentIdByKey[agentKey] = agentId;
         _freshByAgentId[agentId] = isVerified;
+        if (agentId != 0) {
+            _hasProofByAgentId[agentId] = true;
+        }
     }
 
     /// @notice Check if an agent key is currently verified
@@ -34,5 +39,10 @@ contract LocalRegistryHarness {
     /// @notice Check if an agent ID's proof is fresh (test-only: true iff last set via setAgent as verified)
     function isProofFresh(uint256 agentId) external view returns (bool) {
         return _freshByAgentId[agentId];
+    }
+
+    /// @notice Check if an agent ID has a human proof (test-only: true iff a nonzero ID was ever set via setAgent)
+    function hasHumanProof(uint256 agentId) external view returns (bool) {
+        return _hasProofByAgentId[agentId];
     }
 }

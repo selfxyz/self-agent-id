@@ -33,4 +33,40 @@ contract LocalRegistryHarnessTest is Test {
         assertFalse(harness.isVerifiedAgent(KEY));
         assertFalse(harness.isProofFresh(101));
     }
+
+    function test_HasHumanProof_DefaultsFalse() public view {
+        assertFalse(harness.hasHumanProof(101));
+    }
+
+    function test_HasHumanProof_TrueAfterSetVerified() public {
+        harness.setAgent(KEY, 101, true);
+        assertTrue(harness.hasHumanProof(101));
+    }
+
+    function test_HasHumanProof_TrueAfterSetUnverified() public {
+        harness.setAgent(KEY, 101, false);
+        assertTrue(harness.hasHumanProof(101));
+        assertFalse(harness.isProofFresh(101));
+    }
+
+    function test_HasHumanProof_FalseForDifferentUnsetId() public {
+        harness.setAgent(KEY, 101, true);
+        assertFalse(harness.hasHumanProof(102));
+    }
+
+    function test_HasHumanProof_FalseForZero() public {
+        assertFalse(harness.hasHumanProof(0));
+        harness.setAgent(KEY, 101, true);
+        harness.setAgent(KEY, 0, true);
+        assertFalse(harness.hasHumanProof(0));
+        assertTrue(harness.hasHumanProof(101));
+    }
+
+    function test_HasHumanProof_StaysTrueForPreviousIdAfterKeyReassigned() public {
+        harness.setAgent(KEY, 101, true);
+        harness.setAgent(KEY, 202, false);
+        assertEq(harness.getAgentId(KEY), 202);
+        assertTrue(harness.hasHumanProof(101));
+        assertTrue(harness.hasHumanProof(202));
+    }
 }
