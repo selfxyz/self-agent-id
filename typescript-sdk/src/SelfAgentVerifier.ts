@@ -234,12 +234,6 @@ interface ReplayEntry {
   signer: string;
 }
 
-/** A replay-cache slot held by an in-flight `verify()` call. */
-interface ReplayReservation {
-  key: string;
-  entry: ReplayEntry;
-}
-
 // ── Rate limiter: sliding window, keyed by agent address ────────────────────
 
 /** Request timestamps (ms) for one agent within the last hour. */
@@ -570,6 +564,11 @@ export class SelfAgentVerifier {
   private replayCache = new Map<string, ReplayEntry>();
   /** Live replay entries per signer; zero counts are deleted. */
   private replaySignerCounts = new Map<string, number>();
+  /**
+   * Replay keys of verified signatures whose agent checks are in flight.
+   * Rejects concurrent duplicates; not counted against the cache limits.
+   */
+  private pendingReplayKeys = new Set<string>();
   private selfProviderCache: { address: string; expiresAt: number } | null =
     null;
 
@@ -770,40 +769,41 @@ export class SelfAgentVerifier {
       signerKey = `secp256k1:${signerAddress.toLowerCase()}`;
     }
 
-    // 4. Replay: reserve the slot for this signer + signed message.
+    // 4. Replay: accept each signer + signed message once.
     //    - Keyed on the signer and the message hash, not the signature bytes,
     //      so every encoding of one signature maps to the same entry.
-    //    - Reserved only after the signature verified, so a request can only
-    //      occupy the slot of a message its own key signed.
-    //    - Reserved synchronously before the on-chain calls, so concurrent
-    //      duplicates are rejected while the first one is in flight.
-    //    - Released if any later check fails or throws; only accepted requests
-    //      keep their entry.
-    //    - Counted against the signer, which may hold at most
-    //      replayCacheMaxEntriesPerSigner live entries.
-    let reservation: ReplayReservation | null = null;
-    if (this.enableReplayProtection) {
-      const replayKey = `${signerKey}:${message.toLowerCase()}`;
-      const reserved = this.reserveReplay(signerKey, replayKey, ts);
-      if (typeof reserved === "string") {
-        return {
-          ...empty,
-          agentAddress: signerAddress,
-          agentKey,
-          error: reserved,
-        };
-      }
-      reservation = reserved;
+    //    - Checked only after the signature verified, so a request can only
+    //      match the entry of a message its own key signed.
+    //    - Marked pending synchronously before the on-chain calls, so
+    //      concurrent duplicates are rejected while the first one is in
+    //      flight. Pending keys do not use cache capacity.
+    //    - Recorded (and counted against the signer, which may hold at most
+    //      replayCacheMaxEntriesPerSigner live entries) only after the agent
+    //      checks pass; failed or thrown checks leave no entry.
+    if (!this.enableReplayProtection) {
+      return this.checkAgent(signerAddress, agentKey);
     }
 
-    let accepted = false;
+    const replayKey = `${signerKey}:${message.toLowerCase()}`;
+    const rejected = (error: string): VerificationResult => ({
+      ...empty,
+      agentAddress: signerAddress,
+      agentKey,
+      error,
+    });
+    if (this.isReplay(replayKey)) return rejected("Replay detected");
+
+    this.pendingReplayKeys.add(replayKey);
+    let result: VerificationResult;
     try {
-      const result = await this.checkAgent(signerAddress, agentKey);
-      accepted = result.valid;
-      return result;
+      result = await this.checkAgent(signerAddress, agentKey);
     } finally {
-      if (reservation && !accepted) this.releaseReplay(reservation);
+      this.pendingReplayKeys.delete(replayKey);
     }
+    if (!result.valid) return result;
+
+    const replayError = this.recordReplay(signerKey, replayKey, ts);
+    return replayError ? rejected(replayError) : result;
   }
 
   /**
@@ -1181,29 +1181,39 @@ export class SelfAgentVerifier {
     this.selfProviderCache = null;
     this.replayCache.clear();
     this.replaySignerCounts.clear();
+    this.pendingReplayKeys.clear();
   }
 
   /**
-   * Reserve the replay-cache slot for a signed request.
+   * Whether a signer + message is already accepted (live entry) or in flight.
+   * Read-only: does not use cache capacity or the signer's quota.
    *
-   * Synchronous, so the checks and the insert cannot interleave with another
-   * `verify()` call. Expired entries are pruned when the cache or the
-   * signer's quota is full; live entries are never evicted, and the request
-   * is rejected instead.
+   * @param key - Signer + signed message hash.
+   * @returns True if the request must be rejected as a replay.
+   */
+  private isReplay(key: string): boolean {
+    if (this.pendingReplayKeys.has(key)) return true;
+    const existing = this.replayCache.get(key);
+    return existing !== undefined && existing.expiresAt >= Date.now();
+  }
+
+  /**
+   * Record an accepted request in the replay cache.
+   *
+   * Called after the agent checks pass. Synchronous, so the checks and the
+   * insert cannot interleave with another `verify()` call. Expired entries
+   * are pruned when the cache or the signer's quota is full; live entries are
+   * never evicted, and the request is rejected instead.
    *
    * @param signer - Signer key (recovered address or Ed25519 public key).
    * @param key - Signer + signed message hash.
    * @param ts - Signed timestamp (ms); the entry lives through `ts + maxAgeMs`.
-   * @returns The reservation, "Replay detected" if the slot is taken,
-   *   "Replay cache full" if no slot is free, or "Replay cache signer limit
-   *   reached" if the signer holds `replayCacheMaxEntriesPerSigner` live
-   *   entries.
+   * @returns null once recorded, "Replay detected" if the key is already a
+   *   live entry, "Replay cache full" if no slot is free, or "Replay cache
+   *   signer limit reached" if the signer holds
+   *   `replayCacheMaxEntriesPerSigner` live entries.
    */
-  private reserveReplay(
-    signer: string,
-    key: string,
-    ts: number,
-  ): ReplayReservation | string {
+  private recordReplay(signer: string, key: string, ts: number): string | null {
     const now = Date.now();
     const existing = this.replayCache.get(key);
     if (existing) {
@@ -1228,24 +1238,12 @@ export class SelfAgentVerifier {
       }
     }
 
-    const entry: ReplayEntry = { expiresAt: ts + this.maxAgeMs, signer };
-    this.replayCache.set(key, entry);
+    this.replayCache.set(key, { expiresAt: ts + this.maxAgeMs, signer });
     this.replaySignerCounts.set(
       signer,
       (this.replaySignerCounts.get(signer) ?? 0) + 1,
     );
-    return { key, entry };
-  }
-
-  /**
-   * Free a reserved replay slot for a request that was not accepted.
-   *
-   * @param reservation - The slot returned by `reserveReplay`.
-   */
-  private releaseReplay(reservation: ReplayReservation): void {
-    if (this.replayCache.get(reservation.key) === reservation.entry) {
-      this.deleteReplayEntry(reservation.key, reservation.entry);
-    }
+    return null;
   }
 
   /**
