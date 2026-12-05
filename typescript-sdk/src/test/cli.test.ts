@@ -142,11 +142,14 @@ type FreshnessAnswer = "fresh" | "expired" | "error";
 /**
  * Start a local JSON-RPC server for chain 31337 whose registry reports the
  * given agent as registered (`isVerifiedAgent` true, `getAgentId` = agentId)
- * and answers `isProofFresh` per `freshness`.
+ * and answers `isProofFresh` per `freshness`. With `stallAfterFreshnessRead`,
+ * every request after the first `isProofFresh` answer is left unanswered, so
+ * later polls only end when the wait deadline cuts them short.
  */
 async function startRegisteredAgentRpc(
   agentId: number,
   freshness: FreshnessAnswer,
+  stallAfterFreshnessRead = false,
 ): Promise<{ url: string; close: () => void }> {
   const selector = (sig: string) => ethers.id(sig).slice(0, 10);
   const IS_VERIFIED = selector("isVerifiedAgent(bytes32)");
@@ -181,11 +184,23 @@ async function startRegisteredAgentRpc(
     return { jsonrpc: "2.0", id: call.id, result };
   };
 
+  let freshnessAnswered = false;
   const rpc = createHttpServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      if (stallAfterFreshnessRead && freshnessAnswered) return;
       const body = JSON.parse(raw) as RpcCall | RpcCall[];
+      const calls = Array.isArray(body) ? body : [body];
+      if (
+        calls.some(
+          (c) =>
+            (c.params?.[0]?.data ?? c.params?.[0]?.input ?? "").slice(0, 10) ===
+            IS_PROOF_FRESH,
+        )
+      ) {
+        freshnessAnswered = true;
+      }
       res.setHeader("Content-Type", "application/json");
       res.end(
         JSON.stringify(Array.isArray(body) ? body.map(answer) : answer(body)),
@@ -194,7 +209,13 @@ async function startRegisteredAgentRpc(
   });
   await new Promise<void>((r) => rpc.listen(0, "127.0.0.1", r));
   const port = (rpc.address() as AddressInfo).port;
-  return { url: `http://127.0.0.1:${port}`, close: () => rpc.close() };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => {
+      rpc.closeAllConnections();
+      rpc.close();
+    },
+  };
 }
 
 /** Create a linked registration session on chain 31337 against `rpcUrl`. */
@@ -552,6 +573,21 @@ describe("CLI registration", () => {
       }>(sessionPath);
       assert.strictEqual(session.state.stage, "initialized");
       assert.strictEqual(session.state.agentId, undefined);
+      assert.match(session.state.lastError || "", /human proof has expired/);
+    } finally {
+      rpc.close();
+    }
+  });
+
+  it("register wait keeps the expired-proof reason when a later poll is cut short", async () => {
+    const rpc = await startRegisteredAgentRpc(7, "expired", true);
+    try {
+      const sessionPath = initLocalRegisterSession(rpc.url);
+      const wait = await runShortRegisterWait(sessionPath);
+      assert.strictEqual(wait.status, 2, wait.stdout);
+      assert.match(wait.stderr, /human proof has expired/);
+      assert.doesNotMatch(wait.stderr, /did not complete before the timeout/);
+      const session = readJson<{ state: { lastError?: string } }>(sessionPath);
       assert.match(session.state.lastError || "", /human proof has expired/);
     } finally {
       rpc.close();

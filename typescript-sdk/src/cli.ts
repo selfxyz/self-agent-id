@@ -821,6 +821,25 @@ interface OnChainPoll {
  */
 async function pollOnChain(session: CliSession): Promise<OnChainPoll> {
   const provider = new ethers.JsonRpcProvider(session.network.rpcUrl);
+  try {
+    return await readOnChainStatus(session, provider);
+  } finally {
+    // One provider per poll; release it so polls do not accumulate providers.
+    provider.destroy();
+  }
+}
+
+/**
+ * Reads the session agent's registration and proof freshness through `provider`.
+ *
+ * @param session - CLI session containing network and agent address info.
+ * @param provider - Provider for the session's network.
+ * @returns See {@link pollOnChain}.
+ */
+async function readOnChainStatus(
+  session: CliSession,
+  provider: ethers.JsonRpcProvider,
+): Promise<OnChainPoll> {
   const registry = typedRegistry(session.network.registryAddress, provider);
   const agentKey = expectedAgentKeyHex(session.registration.agentAddress);
   const [registeredRaw, agentIdRaw] = await Promise.all([
@@ -919,8 +938,14 @@ async function commandWait(flags: FlagMap): Promise<void> {
 
   const deadline = Date.now() + timeoutSeconds * 1000;
   let lastPollError = "";
+  // Why the last completed poll did not count as verified (register only).
+  let lastNotVerifiedReason = "";
+  let polled = false;
 
   while (Date.now() < deadline) {
+    // A poll started this close to the deadline would only be cut short.
+    if (polled && deadline - Date.now() < MIN_POLL_WINDOW_MS) break;
+    polled = true;
     try {
       // Bound each poll by the deadline: an unreachable RPC can stall forever.
       const { registered, verified, agentId, notVerifiedReason } =
@@ -930,6 +955,7 @@ async function commandWait(flags: FlagMap): Promise<void> {
       // on timeout, never as verified.
       if (operation === "register" && notVerifiedReason) {
         lastPollError = notVerifiedReason;
+        lastNotVerifiedReason = notVerifiedReason;
       }
       const reachedTarget =
         operation === "register"
@@ -954,7 +980,11 @@ async function commandWait(flags: FlagMap): Promise<void> {
         return;
       }
     } catch (err) {
-      lastPollError = err instanceof Error ? err.message : String(err);
+      // A poll cut short by the wait deadline says nothing new; keep the
+      // reason a completed poll gave (e.g. an expired proof) instead.
+      if (!(err instanceof DeadlineError && lastNotVerifiedReason)) {
+        lastPollError = err instanceof Error ? err.message : String(err);
+      }
     }
 
     await new Promise((r) =>
@@ -982,13 +1012,24 @@ async function commandWait(flags: FlagMap): Promise<void> {
   );
 }
 
+/** Minimum time left before the wait deadline for another poll to start. */
+const MIN_POLL_WINDOW_MS = 100;
+
+/** Rejection used by {@link withDeadline} when the deadline passes first. */
+class DeadlineError extends Error {
+  constructor() {
+    super("RPC call did not complete before the timeout");
+    this.name = "DeadlineError";
+  }
+}
+
 /**
  * Settle with `promise`, or reject once `deadline` passes.
  *
  * @param promise - Work to wait for.
  * @param deadline - Epoch milliseconds after which to give up.
  * @returns What `promise` resolves to.
- * @throws What `promise` rejects with, or a timeout error at the deadline.
+ * @throws What `promise` rejects with, or a {@link DeadlineError} at the deadline.
  */
 async function withDeadline<T>(
   promise: Promise<T>,
@@ -997,7 +1038,7 @@ async function withDeadline<T>(
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error("RPC call did not complete before the timeout")),
+      () => reject(new DeadlineError()),
       Math.max(0, deadline - Date.now()),
     );
   });
