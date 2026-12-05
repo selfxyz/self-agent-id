@@ -9,10 +9,18 @@
  * never reach internal services. MCP_AUTH_FETCH_ALLOWED_HOSTS restricts hosts
  * (supports "*.example.com"); MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS=true
  * disables the private-network check.
+ *
+ * The check resolves DNS once per hop, and {@link fetchValidatedTarget}
+ * connects only to the addresses that check approved, keeping the hostname for
+ * TLS SNI, certificate verification and the Host header.
  */
 
+import type { LookupAddress, LookupOptions } from "node:dns";
 import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { BlockList, isIP, type LookupFunction } from "node:net";
+import { Readable } from "node:stream";
 
 const HTTP_PROTOCOLS = new Set(["http:", "https:"]);
 
@@ -107,8 +115,27 @@ function envFlag(name: string, fallback: boolean): boolean {
   return value === "1" || value === "true" || value === "yes";
 }
 
-/** Outcome of an egress check: the parsed URL, or why it was refused. */
-type EgressResult = { ok: true; url: URL } | { ok: false; error: string };
+/**
+ * A URL that passed the egress policy, with the addresses it was checked
+ * against. Pass it to {@link fetchValidatedTarget} so the connection goes to
+ * one of those addresses rather than to a fresh DNS answer.
+ */
+export interface ValidatedTarget {
+  /** The parsed URL (hostname unchanged, used for TLS SNI and Host). */
+  url: URL;
+  /** Normalised hostname: lowercase, no IPv6 brackets or trailing dot. */
+  host: string;
+  /**
+   * Addresses that passed the private-range check. Empty when the host is an
+   * IP literal or MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS is set (nothing to
+   * pin; the system resolver is used).
+   */
+  addresses: LookupAddress[];
+}
+
+/** Outcome of an egress check: the validated target, or why it was refused. */
+export type EgressResult =
+  ({ ok: true } & ValidatedTarget) | { ok: false; error: string };
 
 /**
  * Validate one hop of an authenticated fetch.
@@ -119,7 +146,8 @@ type EgressResult = { ok: true; url: URL } | { ok: false; error: string };
  * names, and every DNS answer against the blocked ranges.
  *
  * @param rawUrl - URL requested by the MCP client or a redirect.
- * @returns `{ ok: true, url }`, or `{ ok: false, error }` with the reason.
+ * @returns `{ ok: true, url, host, addresses }`, or `{ ok: false, error }`
+ *   with the reason.
  */
 export async function validateAuthenticatedFetchUrl(
   rawUrl: string,
@@ -156,9 +184,8 @@ export async function validateAuthenticatedFetchUrl(
     };
   }
 
-  if (envFlag("MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS", false)) {
-    return { ok: true, url: parsed };
-  }
+  const allowed: EgressResult = { ok: true, url: parsed, host, addresses: [] };
+  if (envFlag("MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS", false)) return allowed;
 
   const blocked: EgressResult = {
     ok: false,
@@ -167,8 +194,7 @@ export async function validateAuthenticatedFetchUrl(
       "Set MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS=true to override.",
   };
 
-  if (isIP(host))
-    return isBlockedAddress(host) ? blocked : { ok: true, url: parsed };
+  if (isIP(host)) return isBlockedAddress(host) ? blocked : allowed;
 
   // Single-label names (intranet hosts, "localhost", "metadata") and the
   // reserved .localhost / .internal suffixes never point at public services.
@@ -180,16 +206,12 @@ export async function validateAuthenticatedFetchUrl(
     return blocked;
   }
 
-  let addresses: Array<{ address: string }>;
+  let addresses: LookupAddress[];
   try {
     addresses = await lookup(host, { all: true, verbatim: true });
   } catch {
     return { ok: false, error: `Host "${host}" could not be resolved` };
   }
-  // ponytail: fetch() resolves the name again, so a DNS-rebinding server can
-  // still answer differently between this check and the connect. Closing that
-  // needs a pinned-IP dispatcher (undici connect.lookup); set
-  // MCP_AUTH_FETCH_ALLOWED_HOSTS in production to remove the exposure.
   if (
     addresses.length === 0 ||
     addresses.some((a) => isBlockedAddress(a.address))
@@ -197,5 +219,186 @@ export async function validateAuthenticatedFetchUrl(
     return blocked;
   }
 
-  return { ok: true, url: parsed };
+  // The caller connects to these exact addresses (see fetchValidatedTarget),
+  // so a later DNS answer cannot change where the request goes.
+  return { ...allowed, addresses };
+}
+
+/**
+ * Build a `net` lookup function that answers only with pre-validated
+ * addresses, so the socket connects to an address the egress policy checked.
+ * It fails closed for any other hostname or when no address matches the
+ * requested family.
+ *
+ * @param host - Normalised hostname the addresses belong to.
+ * @param addresses - Addresses that passed the egress policy.
+ * @returns A lookup function for `http.request` / `net.connect`.
+ */
+export function createPinnedLookup(
+  host: string,
+  addresses: readonly LookupAddress[],
+): LookupFunction {
+  return (
+    hostname: string,
+    options: LookupOptions,
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address: string | LookupAddress[],
+      family?: number,
+    ) => void,
+  ) => {
+    const name = hostname.toLowerCase().replace(/\.$/, "");
+    const family =
+      options.family === "IPv4"
+        ? 4
+        : options.family === "IPv6"
+          ? 6
+          : options.family;
+    const matches =
+      name === host
+        ? addresses.filter((a) => !family || a.family === family)
+        : [];
+    if (matches.length === 0) {
+      const err: NodeJS.ErrnoException = new Error(
+        `No validated address for ${hostname}`,
+      );
+      err.code = "ENOTFOUND";
+      callback(err, []);
+      return;
+    }
+    if (options.all) {
+      callback(
+        null,
+        matches.map((a) => ({ address: a.address, family: a.family })),
+      );
+    } else {
+      callback(null, matches[0].address, matches[0].family);
+    }
+  };
+}
+
+/** Request options for {@link fetchValidatedTarget}. */
+export interface ValidatedRequestInit {
+  /** HTTP method. */
+  method: string;
+  /** Request headers (Host is derived from the URL). */
+  headers: Record<string, string>;
+  /** Request body, if any. */
+  body?: string;
+  /** Aborts the request and the response body. */
+  signal?: AbortSignal;
+}
+
+// Statuses whose Response must not carry a body.
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
+
+/**
+ * Wrap a Node response in a WHATWG Response.
+ *
+ * @param res - Incoming response.
+ * @returns A Response streaming the body.
+ * @throws RangeError for a status outside 200-599.
+ */
+function toWebResponse(res: IncomingMessage): Response {
+  const headers = new Headers();
+  for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
+    headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+  }
+  const status = res.statusCode ?? 0;
+  const init = { status, statusText: res.statusMessage, headers };
+  if (NULL_BODY_STATUSES.has(status)) {
+    res.resume();
+    return new Response(null, init);
+  }
+  return new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, init);
+}
+
+/**
+ * Read an aborted signal's reason as an Error.
+ *
+ * @param signal - An aborted signal.
+ * @returns The reason (e.g. a TimeoutError DOMException), or a generic
+ *   AbortError when the reason is not an Error.
+ */
+function abortReason(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * Send one HTTP request to a target returned by
+ * {@link validateAuthenticatedFetchUrl}.
+ *
+ * The socket connects only to `target.addresses` (when non-empty), while the
+ * URL's hostname is kept for the Host header, TLS SNI and certificate
+ * verification. Redirects are never followed: 3xx responses are returned so
+ * the caller can validate the next hop. A fresh connection is used for every
+ * call (no pooled sockets). The response body is not decompressed (no
+ * Accept-Encoding is sent).
+ *
+ * @param target - A validated target.
+ * @param init - Method, headers, body and abort signal.
+ * @returns The response.
+ * @throws TypeError for a GET/HEAD request with a body (as `fetch` does); the
+ *   signal's reason when aborted; otherwise the underlying network error.
+ */
+export function fetchValidatedTarget(
+  target: ValidatedTarget,
+  init: ValidatedRequestInit,
+): Promise<Response> {
+  const method = init.method.toUpperCase();
+  if (init.body !== undefined && (method === "GET" || method === "HEAD")) {
+    return Promise.reject(
+      new TypeError("Request with GET/HEAD method cannot have body"),
+    );
+  }
+  const send = target.url.protocol === "https:" ? httpsRequest : httpRequest;
+  const { signal } = init;
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+
+  return new Promise<Response>((resolve, reject) => {
+    let response: IncomingMessage | undefined;
+    const req = send(
+      target.url,
+      {
+        method,
+        headers: init.headers,
+        agent: false,
+        lookup:
+          target.addresses.length > 0
+            ? createPinnedLookup(target.host, target.addresses)
+            : undefined,
+      },
+      (res) => {
+        response = res;
+        res.once("close", stopListening);
+        try {
+          resolve(toWebResponse(res));
+        } catch (err) {
+          res.destroy();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      },
+    );
+    // Abort with the signal's reason (e.g. TimeoutError), before or after the
+    // response headers arrive, so callers see the same error as with fetch.
+    const onAbort = () => {
+      if (!signal) return;
+      const reason = abortReason(signal);
+      response?.destroy(reason);
+      req.destroy(reason);
+    };
+    function stopListening() {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.once("close", () => {
+      if (!response) stopListening();
+    });
+    req.on("error", reject);
+    req.end(init.body);
+  });
 }

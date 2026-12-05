@@ -2,12 +2,23 @@
 
 /** Tests for the authenticated-fetch egress policy (egress.ts). */
 
+import type { LookupOptions } from "node:dns";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+  createServer as createTlsServer,
+  type Server as TlsServer,
+} from "node:tls";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const lookupMock = vi.fn();
 vi.mock("node:dns/promises", () => ({ lookup: lookupMock }));
 
-const { validateAuthenticatedFetchUrl } = await import("./egress.js");
+const {
+  createPinnedLookup,
+  fetchValidatedTarget,
+  validateAuthenticatedFetchUrl,
+} = await import("./egress.js");
 
 const PUBLIC_IP = [{ address: "93.184.216.34", family: 4 }];
 
@@ -136,5 +147,194 @@ describe("mcp egress policy", () => {
     expect(
       (await validateAuthenticatedFetchUrl("https://api.example.com/")).ok,
     ).toBe(false);
+  });
+});
+
+describe("validated target pinning", () => {
+  beforeEach(() => {
+    lookupMock.mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("returns the addresses it checked", async () => {
+    lookupMock.mockResolvedValueOnce(PUBLIC_IP);
+    await expect(
+      validateAuthenticatedFetchUrl("https://API.Example.com./v1"),
+    ).resolves.toMatchObject({
+      ok: true,
+      host: "api.example.com",
+      addresses: PUBLIC_IP,
+    });
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("pins nothing for IP literals or the private-network override", async () => {
+    await expect(
+      validateAuthenticatedFetchUrl("http://[2606:4700::1111]/"),
+    ).resolves.toMatchObject({ ok: true, addresses: [] });
+    vi.stubEnv("MCP_AUTH_FETCH_ALLOW_PRIVATE_NETWORKS", "true");
+    await expect(
+      validateAuthenticatedFetchUrl("https://example.com/"),
+    ).resolves.toMatchObject({ ok: true, addresses: [] });
+    expect(lookupMock).not.toHaveBeenCalled();
+  });
+
+  it("answers lookups only with the validated addresses", () => {
+    const lookup = createPinnedLookup("api.example.com", [
+      { address: "93.184.216.34", family: 4 },
+      { address: "2606:2800:220:1::1", family: 6 },
+    ]);
+    const call = (host: string, options: LookupOptions) =>
+      new Promise<unknown[]>((resolve) =>
+        lookup(host, options, (...args: unknown[]) => resolve(args)),
+      );
+
+    return Promise.all([
+      expect(call("api.example.com", { all: true })).resolves.toEqual([
+        null,
+        [
+          { address: "93.184.216.34", family: 4 },
+          { address: "2606:2800:220:1::1", family: 6 },
+        ],
+      ]),
+      expect(call("API.example.com.", { family: 6 })).resolves.toEqual([
+        null,
+        "2606:2800:220:1::1",
+        6,
+      ]),
+      call("other.example.com", {}).then(([err]) =>
+        expect(err).toMatchObject({ code: "ENOTFOUND" }),
+      ),
+    ]);
+  });
+
+  it("fails closed when no validated address has the requested family", async () => {
+    const lookup = createPinnedLookup("api.example.com", PUBLIC_IP);
+    const [err] = await new Promise<unknown[]>((resolve) =>
+      lookup("api.example.com", { family: 6 }, (...args: unknown[]) =>
+        resolve(args),
+      ),
+    );
+    expect(err).toMatchObject({ code: "ENOTFOUND" });
+  });
+
+  // The loopback servers below stand in for "the validated address": the URL
+  // keeps a hostname whose real DNS answer is irrelevant, because the pinned
+  // lookup never consults the resolver.
+  describe("over loopback", () => {
+    const servers: Array<Server | TlsServer> = [];
+
+    /**
+     * Start a server on an ephemeral loopback port.
+     *
+     * @param server - HTTP or TLS server.
+     * @returns The bound port.
+     */
+    async function listen(server: Server | TlsServer): Promise<number> {
+      servers.push(server);
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      return (server.address() as AddressInfo).port;
+    }
+
+    afterEach(async () => {
+      await Promise.all(
+        servers.splice(0).map(
+          (s) =>
+            new Promise<void>((resolve) => {
+              s.close(() => resolve());
+              if ("closeAllConnections" in s) s.closeAllConnections();
+            }),
+        ),
+      );
+    });
+
+    it("connects to the validated address and keeps the Host header", async () => {
+      let seenHost: string | undefined;
+      const port = await listen(
+        createServer((req, res) => {
+          seenHost = req.headers.host;
+          res.writeHead(302, { location: "/next", "x-test": "1" });
+          res.end("moved");
+        }),
+      );
+
+      const response = await fetchValidatedTarget(
+        {
+          url: new URL(`http://rebind.example.com:${port}/start`),
+          host: "rebind.example.com",
+          addresses: [{ address: "127.0.0.1", family: 4 }],
+        },
+        { method: "GET", headers: { "x-self-agent-signature": "0xsig" } },
+      );
+
+      expect(seenHost).toBe(`rebind.example.com:${port}`);
+      // Redirects are returned to the caller, never followed here.
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe("/next");
+      expect(await response.text()).toBe("moved");
+    });
+
+    it("sends the original hostname as TLS SNI", async () => {
+      let seenServername: string | undefined;
+      const server = createTlsServer({
+        SNICallback(servername, callback) {
+          seenServername = servername;
+          callback(new Error("no certificate in tests"), undefined);
+        },
+      });
+      server.on("tlsClientError", () => undefined);
+      const port = await listen(server);
+
+      await expect(
+        fetchValidatedTarget(
+          {
+            url: new URL(`https://rebind.example.com:${port}/`),
+            host: "rebind.example.com",
+            addresses: [{ address: "127.0.0.1", family: 4 }],
+          },
+          { method: "GET", headers: {} },
+        ),
+      ).rejects.toBeInstanceOf(Error);
+      expect(seenServername).toBe("rebind.example.com");
+    });
+
+    it("surfaces the abort reason when a timeout hits during the body", async () => {
+      const port = await listen(
+        createServer((_req, res) => {
+          res.writeHead(200, { "content-type": "text/plain" });
+          res.write("partial");
+          // Never ends: the caller's timeout must end the read.
+        }),
+      );
+
+      const response = await fetchValidatedTarget(
+        {
+          url: new URL(`http://slow.example.com:${port}/`),
+          host: "slow.example.com",
+          addresses: [{ address: "127.0.0.1", family: 4 }],
+        },
+        { method: "GET", headers: {}, signal: AbortSignal.timeout(100) },
+      );
+      await expect(response.text()).rejects.toMatchObject({
+        name: "TimeoutError",
+      });
+    });
+
+    it("rejects a body on GET like fetch does", async () => {
+      await expect(
+        fetchValidatedTarget(
+          {
+            url: new URL("http://rebind.example.com/"),
+            host: "rebind.example.com",
+            addresses: [{ address: "127.0.0.1", family: 4 }],
+          },
+          { method: "GET", headers: {}, body: "x" },
+        ),
+      ).rejects.toBeInstanceOf(TypeError);
+    });
   });
 });
