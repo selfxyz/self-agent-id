@@ -135,6 +135,7 @@ Possible rejection reasons (TypeScript SDK wording):
 - `"Human has N agents (max M)"`
 - `"Agent's human does not meet minimum age (required: 18, got: 0)"`
 - `"Agent's human did not pass OFAC screening"`
+- `"Agent credentials unavailable"` (a credential requirement is set but the credentials could not be read)
 - `"Rate limit exceeded (100/min)"`
 
 ---
