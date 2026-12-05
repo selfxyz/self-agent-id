@@ -201,7 +201,7 @@ function usage(): string {
     "Commands:",
     "  register init    Create a local registration session (--mode linked | wallet-free)",
     "  register open    Print the QR code URL for the human to scan with the Self app",
-    "  register wait    Wait for on-chain verification",
+    "  register wait    Wait for on-chain verification (a fresh human proof)",
     "  register status  Show current session status",
     "  register export  Export generated agent private key (explicit unsafe flag required)",
     "  deregister init  Create a local deregistration session (--mode linked | wallet-free)",
@@ -795,26 +795,64 @@ function commandOpen(flags: FlagMap): void {
   }
 }
 
+/** Result of one registry poll for a CLI session's agent. */
+interface OnChainPoll {
+  /** The agent key has a human proof (`isVerifiedAgent`); it may have expired. */
+  registered: boolean;
+  /** `registered && isProofFresh(agentId)`: false when the freshness read fails. */
+  verified: boolean;
+  /** On-chain agent ID as a decimal string ("0" when not registered). */
+  agentId: string;
+  /** Why a registered agent is not reported as verified, if it is not. */
+  notVerifiedReason?: string;
+}
+
 /**
- * Queries the on-chain registry to check whether the agent is verified and
- * retrieve its token ID.
+ * Queries the on-chain registry for the session's agent: whether its key is
+ * registered, its token ID and, for a registered agent, whether its human
+ * proof is still fresh (`isProofFresh`).
+ *
+ * An expired proof, or a failed freshness read, is reported as not verified
+ * (fails closed).
  *
  * @param session - CLI session containing network and agent address info.
- * @returns Object with `verified` status and `agentId` token ID string.
- * @throws If an RPC call fails.
+ * @returns Registration and verification status plus the agent ID.
+ * @throws If the `isVerifiedAgent` or `getAgentId` RPC call fails.
  */
-async function pollOnChain(
-  session: CliSession,
-): Promise<{ verified: boolean; agentId: string }> {
+async function pollOnChain(session: CliSession): Promise<OnChainPoll> {
   const provider = new ethers.JsonRpcProvider(session.network.rpcUrl);
   const registry = typedRegistry(session.network.registryAddress, provider);
   const agentKey = expectedAgentKeyHex(session.registration.agentAddress);
-  const [verified, agentIdRaw] = await Promise.all([
+  const [registeredRaw, agentIdRaw] = await Promise.all([
     registry.isVerifiedAgent(agentKey),
     registry.getAgentId(agentKey),
   ]);
-  const agentId = BigInt(agentIdRaw).toString();
-  return { verified: Boolean(verified), agentId };
+  const registered = Boolean(registeredRaw);
+  const agentIdBig = BigInt(agentIdRaw);
+  const agentId = agentIdBig.toString();
+  if (!registered || agentIdBig === 0n) {
+    return { registered, verified: false, agentId };
+  }
+
+  try {
+    if (await registry.isProofFresh(agentIdBig)) {
+      return { registered, verified: true, agentId };
+    }
+    return {
+      registered,
+      verified: false,
+      agentId,
+      notVerifiedReason: `agent ${agentId} is registered but its human proof has expired`,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      registered,
+      verified: false,
+      agentId,
+      notVerifiedReason: `agent ${agentId} is registered but proof freshness could not be read: ${detail}`,
+    };
+  }
 }
 
 /**
@@ -839,6 +877,11 @@ async function commandDeregisterWait(flags: FlagMap): Promise<void> {
  * Core wait command shared by register and deregister flows. Optionally prints
  * the QR code URL, then polls the on-chain registry until the operation
  * completes or times out.
+ *
+ * Registration completes only once the agent is registered with a fresh human
+ * proof (`isProofFresh`); a registered agent whose proof has expired, or whose
+ * freshness cannot be read, is never reported as verified and the wait ends
+ * in a timeout that names the reason.
  *
  * A timeout exits with code 2 and leaves the session's stage unchanged (only
  * `lastError` is recorded); the session is marked "expired" only once its
@@ -880,14 +923,18 @@ async function commandWait(flags: FlagMap): Promise<void> {
   while (Date.now() < deadline) {
     try {
       // Bound each poll by the deadline: an unreachable RPC can stall forever.
-      const { verified, agentId } = await withDeadline(
-        pollOnChain(session),
-        deadline,
-      );
+      const { registered, verified, agentId, notVerifiedReason } =
+        await withDeadline(pollOnChain(session), deadline);
+      // Registration completes only with a fresh proof; a registered agent
+      // whose proof is expired (or unreadable) keeps polling and is reported
+      // on timeout, never as verified.
+      if (operation === "register" && notVerifiedReason) {
+        lastPollError = notVerifiedReason;
+      }
       const reachedTarget =
         operation === "register"
-          ? verified && BigInt(agentId) > 0n
-          : !verified && BigInt(agentId) === 0n;
+          ? verified
+          : !registered && BigInt(agentId) === 0n;
       if (reachedTarget) {
         session.state.stage =
           operation === "register"

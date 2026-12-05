@@ -68,7 +68,7 @@ Defaults to **testnet** (the SDK classes default to **mainnet**). Supports `link
 ```bash
 npx -p @selfxyz/agent-sdk self-agent register init --mode wallet-free --minimum-age 18 --out .self/session.json
 npx -p @selfxyz/agent-sdk self-agent register open --session .self/session.json   # prints the QR URL
-npx -p @selfxyz/agent-sdk self-agent register wait --session .self/session.json   # exit 0 done, 2 timeout
+npx -p @selfxyz/agent-sdk self-agent register wait --session .self/session.json   # exit 0 verified (fresh proof), 2 timeout
 npx -p @selfxyz/agent-sdk self-agent register export --session .self/session.json --unsafe --print-private-key
 ```
 

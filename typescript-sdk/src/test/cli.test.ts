@@ -136,6 +136,107 @@ async function getFreePort(): Promise<number> {
   });
 }
 
+/** How the fake registry answers `isProofFresh`. */
+type FreshnessAnswer = "fresh" | "expired" | "error";
+
+/**
+ * Start a local JSON-RPC server for chain 31337 whose registry reports the
+ * given agent as registered (`isVerifiedAgent` true, `getAgentId` = agentId)
+ * and answers `isProofFresh` per `freshness`.
+ */
+async function startRegisteredAgentRpc(
+  agentId: number,
+  freshness: FreshnessAnswer,
+): Promise<{ url: string; close: () => void }> {
+  const selector = (sig: string) => ethers.id(sig).slice(0, 10);
+  const IS_VERIFIED = selector("isVerifiedAgent(bytes32)");
+  const GET_AGENT_ID = selector("getAgentId(bytes32)");
+  const IS_PROOF_FRESH = selector("isProofFresh(uint256)");
+  const word = (n: number | bigint) => ethers.toBeHex(n, 32);
+
+  interface RpcCall {
+    id: number;
+    method: string;
+    params?: Array<{ data?: string; input?: string }>;
+  }
+  const answer = (call: RpcCall) => {
+    if (call.method === "eth_chainId") {
+      return { jsonrpc: "2.0", id: call.id, result: "0x7a69" };
+    }
+    const data = call.params?.[0]?.data ?? call.params?.[0]?.input ?? "";
+    const sel = data.slice(0, 10);
+    if (sel === IS_PROOF_FRESH && freshness === "error") {
+      return {
+        jsonrpc: "2.0",
+        id: call.id,
+        error: { code: -32000, message: "upstream unavailable" },
+      };
+    }
+    let result = word(0);
+    if (sel === IS_VERIFIED) result = word(1);
+    else if (sel === GET_AGENT_ID) result = word(agentId);
+    else if (sel === IS_PROOF_FRESH) {
+      result = word(freshness === "fresh" ? 1 : 0);
+    }
+    return { jsonrpc: "2.0", id: call.id, result };
+  };
+
+  const rpc = createHttpServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const body = JSON.parse(raw) as RpcCall | RpcCall[];
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify(Array.isArray(body) ? body.map(answer) : answer(body)),
+      );
+    });
+  });
+  await new Promise<void>((r) => rpc.listen(0, "127.0.0.1", r));
+  const port = (rpc.address() as AddressInfo).port;
+  return { url: `http://127.0.0.1:${port}`, close: () => rpc.close() };
+}
+
+/** Create a linked registration session on chain 31337 against `rpcUrl`. */
+function initLocalRegisterSession(rpcUrl: string): string {
+  const sessionPath = createTempSessionPath();
+  const init = runCli([
+    "register",
+    "init",
+    "--mode",
+    "linked",
+    "--human-address",
+    HUMAN_ADDRESS,
+    "--chain",
+    "31337",
+    "--registry",
+    "0x0000000000000000000000000000000000000001",
+    "--rpc",
+    rpcUrl,
+    "--out",
+    sessionPath,
+  ]);
+  assert.strictEqual(init.status, 0, init.stderr);
+  return sessionPath;
+}
+
+/** Run `register wait` for a bounded time (default 1s). */
+function runShortRegisterWait(
+  sessionPath: string,
+  timeoutSeconds = 1,
+): Promise<CliResult> {
+  return runCliAsync([
+    "register",
+    "wait",
+    "--session",
+    sessionPath,
+    "--timeout-seconds",
+    String(timeoutSeconds),
+    "--poll-ms",
+    "200",
+  ]);
+}
+
 describe("CLI registration", () => {
   before(async () => {
     if (!LIVE) return;
@@ -407,6 +508,66 @@ describe("CLI registration", () => {
       }>(sessionPath);
       assert.strictEqual(session.state.stage, "initialized");
       assert.match(session.state.lastError || "", /Timed out/);
+    } finally {
+      rpc.close();
+    }
+  });
+
+  it("register wait reports a registered agent with a fresh proof as verified", async () => {
+    const rpc = await startRegisteredAgentRpc(7, "fresh");
+    try {
+      const sessionPath = initLocalRegisterSession(rpc.url);
+      // Generous timeout: this exits as soon as verification succeeds, so a
+      // long bound only guards against slow child startup / RPC under load.
+      const wait = await runShortRegisterWait(sessionPath, 15);
+      assert.strictEqual(wait.status, 0, wait.stderr);
+      const out = JSON.parse(wait.stdout) as {
+        ok: boolean;
+        stage: string;
+        agentId: string;
+      };
+      assert.strictEqual(out.ok, true);
+      assert.strictEqual(out.stage, "onchain_verified");
+      assert.strictEqual(out.agentId, "7");
+      const session = readJson<{ state: { stage: string; agentId?: string } }>(
+        sessionPath,
+      );
+      assert.strictEqual(session.state.stage, "onchain_verified");
+      assert.strictEqual(session.state.agentId, "7");
+    } finally {
+      rpc.close();
+    }
+  });
+
+  it("register wait does not report a registered agent with an expired proof as verified", async () => {
+    const rpc = await startRegisteredAgentRpc(7, "expired");
+    try {
+      const sessionPath = initLocalRegisterSession(rpc.url);
+      const wait = await runShortRegisterWait(sessionPath);
+      assert.strictEqual(wait.status, 2, wait.stdout);
+      assert.doesNotMatch(wait.stdout, /onchain_verified/);
+      assert.match(wait.stderr, /human proof has expired/);
+      const session = readJson<{
+        state: { stage: string; agentId?: string; lastError?: string };
+      }>(sessionPath);
+      assert.strictEqual(session.state.stage, "initialized");
+      assert.strictEqual(session.state.agentId, undefined);
+      assert.match(session.state.lastError || "", /human proof has expired/);
+    } finally {
+      rpc.close();
+    }
+  });
+
+  it("register wait fails closed when proof freshness cannot be read", async () => {
+    const rpc = await startRegisteredAgentRpc(7, "error");
+    try {
+      const sessionPath = initLocalRegisterSession(rpc.url);
+      const wait = await runShortRegisterWait(sessionPath);
+      assert.strictEqual(wait.status, 2, wait.stdout);
+      assert.doesNotMatch(wait.stdout, /onchain_verified/);
+      assert.match(wait.stderr, /proof freshness could not be read/);
+      const session = readJson<{ state: { stage: string } }>(sessionPath);
+      assert.strictEqual(session.state.stage, "initialized");
     } finally {
       rpc.close();
     }
