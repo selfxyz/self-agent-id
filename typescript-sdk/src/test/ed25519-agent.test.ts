@@ -18,6 +18,29 @@ const TEST_KEY_HEX =
   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 describe("Ed25519Agent", () => {
+  it("isRegistered reflects agent id and human proof, independent of proof expiry", async () => {
+    const agent = new Ed25519Agent({
+      privateKey: TEST_KEY_HEX,
+      rpcUrl: "http://localhost:1", // won't be used
+      registryAddress: ethers.ZeroAddress,
+    });
+    const stub = (agentId: bigint, hasProof: boolean) => {
+      (agent as unknown as { registry: unknown }).registry = {
+        getAgentId: async (key: string) => {
+          assert.equal(key, agent.agentKey);
+          return agentId;
+        },
+        hasHumanProof: async () => hasProof,
+      };
+    };
+    stub(0n, false);
+    assert.equal(await agent.isRegistered(), false);
+    stub(7n, true);
+    assert.equal(await agent.isRegistered(), true);
+    stub(7n, false);
+    assert.equal(await agent.isRegistered(), false);
+  });
+
   it("should construct from hex private key without 0x prefix", () => {
     const agent = new Ed25519Agent({
       privateKey: TEST_KEY_HEX,
