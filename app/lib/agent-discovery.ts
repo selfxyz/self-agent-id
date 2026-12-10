@@ -502,8 +502,10 @@ Step 1 — get the challenge (pubkey: your 32-byte Ed25519 public key as 64 hex 
 curl -s -X POST ${base}/api/agent/register/ed25519-challenge \\
   -H 'Content-Type: application/json' \\
   -d '{"pubkey":"<64-hex-pubkey>","network":"testnet"}'
-# → {"challengeHash":"0x…","nonce":"0"}
+# → {"challengeHash":"0x…","nonce":"0","configIndex":0}
 \`\`\`
+
+The challenge commits to the guardian and the config index: for ed25519-linked add "humanAddress" (the guardian), and send the same "disclosures" (minimumAge, ofac) here as in Step 3.
 
 Step 2 — sign the 32 raw bytes of challengeHash (hex-decode it, do not sign the hex string) with your Ed25519 private key. Encode the 64-byte signature as 128 hex chars, no 0x.
 
