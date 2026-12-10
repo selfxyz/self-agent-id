@@ -217,6 +217,107 @@ describe("SelfAgentVerifier Ed25519 path", () => {
     assert.equal(result.agentKey, agent.agentKey);
   });
 
+  it("should accept an Ed25519 request only once per key and message", async () => {
+    const agent = new Ed25519Agent({
+      privateKey: TEST_KEY_HEX,
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+    });
+    const headers = await agent.signRequest("GET", "/api/test");
+
+    const verifier = new SelfAgentVerifier({
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+      requireSelfProvider: false,
+    });
+    (verifier as unknown as { registry: unknown }).registry = {
+      isVerifiedAgent: async () => true,
+      getAgentId: async () => 1n,
+      isProofFresh: async () => true,
+      proofExpiresAt: async () => 0n,
+      getHumanNullifier: async () => 1n,
+      getAgentCountForHuman: async () => 1n,
+    };
+    const params = {
+      signature: headers[HEADERS.SIGNATURE],
+      timestamp: headers[HEADERS.TIMESTAMP],
+      method: "GET",
+      url: "/api/test",
+      keytype: "ed25519",
+      agentKey: headers[HEADERS.KEY],
+    };
+
+    const first = await verifier.verify(params);
+    assert.equal(first.valid, true, first.error);
+
+    const second = await verifier.verify(params);
+    assert.equal(second.valid, false);
+    assert.equal(second.error, "Replay detected");
+
+    // Same key in a different hex case is the same key.
+    const upperKey = "0x" + headers[HEADERS.KEY].slice(2).toUpperCase();
+    const third = await verifier.verify({ ...params, agentKey: upperKey });
+    assert.equal(third.valid, false);
+    assert.equal(third.error, "Replay detected");
+  });
+
+  it("should apply the per-signer replay cache limit to Ed25519 keys", async () => {
+    const agentA = new Ed25519Agent({
+      privateKey: TEST_KEY_HEX,
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+    });
+    const agentB = new Ed25519Agent({
+      privateKey: "11".repeat(32),
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+    });
+
+    const verifier = new SelfAgentVerifier({
+      rpcUrl: "http://localhost:1",
+      registryAddress: ethers.ZeroAddress,
+      requireSelfProvider: false,
+      replayCacheMaxEntriesPerSigner: 1,
+    });
+    (verifier as unknown as { registry: unknown }).registry = {
+      isVerifiedAgent: async () => true,
+      getAgentId: async () => 1n,
+      isProofFresh: async () => true,
+      proofExpiresAt: async () => 0n,
+      getHumanNullifier: async () => 1n,
+      getAgentCountForHuman: async () => 1n,
+    };
+    const paramsFor = async (agent: Ed25519Agent, path: string) => {
+      const headers = await agent.signRequest("GET", path);
+      return {
+        signature: headers[HEADERS.SIGNATURE],
+        timestamp: headers[HEADERS.TIMESTAMP],
+        method: "GET",
+        url: path,
+        keytype: "ed25519",
+        agentKey: headers[HEADERS.KEY],
+      };
+    };
+
+    const first = await verifier.verify(await paramsFor(agentA, "/api/a"));
+    assert.equal(first.valid, true, first.error);
+
+    const second = await verifier.verify(await paramsFor(agentA, "/api/b"));
+    assert.equal(second.valid, false);
+    assert.equal(second.error, "Replay cache signer limit reached");
+
+    // A different hex case of the same key counts against the same signer.
+    const third = await paramsFor(agentA, "/api/c");
+    const upper = await verifier.verify({
+      ...third,
+      agentKey: "0x" + third.agentKey.slice(2).toUpperCase(),
+    });
+    assert.equal(upper.error, "Replay cache signer limit reached");
+
+    const other = await verifier.verify(await paramsFor(agentB, "/api/b"));
+    assert.equal(other.valid, true, other.error);
+  });
+
   it("should reject Ed25519 request without agentKey", async () => {
     const verifier = new SelfAgentVerifier({
       rpcUrl: "http://localhost:1",
