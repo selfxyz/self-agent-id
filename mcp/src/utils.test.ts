@@ -8,6 +8,7 @@ import {
   apiFetch,
   disclosed,
   formatCredentialsSummary,
+  isOfacClear,
   parseAddress,
   readTextCapped,
   safeErrorDescription,
@@ -71,7 +72,10 @@ describe("credentials", () => {
 
   it("only calls a fresh proof verified", () => {
     expect(
-      formatCredentialsSummary({ olderThan: 21n, ofac: [true] }, true),
+      formatCredentialsSummary(
+        { olderThan: 21n, ofac: [true, true, true] },
+        true,
+      ),
     ).toBe("Verified human, 21+, OFAC clear");
     expect(formatCredentialsSummary({ olderThan: 21n }, false)).toBe(
       "Not verified (no fresh human proof)",
@@ -111,5 +115,36 @@ describe("HTTP helpers", () => {
     expect(
       apiErrorText({ status: 400, ok: false, data: { error: "Bad input" } }),
     ).toBe("Bad input");
+  });
+});
+
+describe("isOfacClear", () => {
+  it.each([
+    ["passport (all checks passed)", [true, true, true]],
+    ["EU ID card (no document-number check)", [false, true, true]],
+    ["Aadhaar (no document-number check)", [false, true, true]],
+    ["KYC document (no document-number check)", [false, true, true]],
+  ])("accepts %s", (_label, ofac) => {
+    expect(isOfacClear(ofac)).toBe(true);
+    expect(formatCredentialsSummary({ ofac }, true)).toBe(
+      "Verified human, OFAC clear",
+    );
+  });
+
+  it.each([
+    ["document-number check only", [true, false, false]],
+    ["name and date-of-birth check not passed", [true, false, true]],
+    ["name and year-of-birth check not passed", [false, true, false]],
+    ["all false", [false, false, false]],
+    ["too short", [true, true]],
+    ["empty", []],
+  ])("rejects %s", (_label, ofac) => {
+    expect(isOfacClear(ofac)).toBe(false);
+    expect(formatCredentialsSummary({ ofac }, true)).toBe("Verified human");
+  });
+
+  it("rejects missing flags", () => {
+    expect(isOfacClear(undefined)).toBe(false);
+    expect(isOfacClear(null)).toBe(false);
   });
 });

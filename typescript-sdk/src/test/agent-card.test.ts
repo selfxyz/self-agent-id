@@ -264,6 +264,7 @@ describe("buildAgentCard", () => {
   function createMockRegistry(options?: {
     throwOnCredentials?: boolean;
     hasHumanProof?: boolean;
+    ofac?: boolean[];
   }) {
     return {
       hasHumanProof: async () => options?.hasHumanProof ?? true,
@@ -280,7 +281,7 @@ describe("buildAgentCard", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 21n,
-            ofac: [true, false, false],
+            ofac: options?.ofac ?? [true, true, true],
           }),
       getAddress: async () => REGISTRY_ADDRESS,
       runner: {
@@ -336,6 +337,26 @@ describe("buildAgentCard", () => {
     assert.equal(card.selfProtocol?.credentials?.hasGender, true);
     assert.equal(card.selfProtocol?.credentials?.documentExpiry, "2030-01-01");
   });
+
+  for (const [label, ofac, expected] of [
+    ["EU ID card / Aadhaar / KYC", [false, true, true], true],
+    ["document-number check only", [true, false, false], false],
+  ] as const) {
+    it(`sets ofacScreened=${expected} for ${label} flags`, async () => {
+      const card = await buildAgentCard(
+        1,
+        createMockRegistry({ ofac: [...ofac] }),
+        createMockProvider(),
+        { name: "TestAgent" },
+      );
+
+      assert.equal(card.selfProtocol?.trustModel.ofacScreened, expected);
+      assert.equal(
+        card.selfProtocol?.credentials?.ofacClean,
+        expected ? true : undefined,
+      );
+    });
+  }
 
   it("builds card without credentials when getAgentCredentials throws", async () => {
     const card = await buildAgentCard(

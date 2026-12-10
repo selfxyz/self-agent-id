@@ -120,7 +120,11 @@ describe("self_lookup_agent", () => {
       reply(200, {
         agentId: 4,
         isVerified: true,
-        credentials: { nationality: "\0\0\0", olderThan: 18, ofac: [true] },
+        credentials: {
+          nationality: "\0\0\0",
+          olderThan: 18,
+          ofac: [true, true, true],
+        },
       }),
     );
     const out = textOf(await handleLookupAgent({ agent_id: 4 }, config));

@@ -116,7 +116,11 @@ describe("self_verify_request", () => {
       agentAddress: wallet.address,
       agentId: 12n,
       agentCount: 1n,
-      credentials: { nationality: "\0\0\0", olderThan: 18n, ofac: [true] },
+      credentials: {
+        nationality: "\0\0\0",
+        olderThan: 18n,
+        ofac: [true, true, true],
+      },
     });
   });
   afterEach(() => {
@@ -262,11 +266,68 @@ describe("self_verify_request", () => {
         network: "mainnet",
         rpcUrl: "https://forno.celo.org", // app server RPC; Forno while RPC_CELO is unset
         minimumAge: 18,
-        requireOFACPassed: true,
+        // OFAC is checked by the handler with isOfacClear, not the SDK.
+        requireOFACPassed: false,
         requireSelfProvider: false,
         maxAgentsPerHuman: 0,
       }),
     );
+  });
+
+  it.each([
+    ["passport", [true, true, true], true],
+    ["EU ID card / Aadhaar / KYC", [false, true, true], true],
+    ["document-number check only", [true, false, false], false],
+    ["name and year-of-birth check not passed", [false, true, false], false],
+  ])(
+    "with require_ofac, applies the OFAC rule to %s flags",
+    async (_label, ofac, expected) => {
+      verifyMock.mockResolvedValue({
+        valid: true,
+        agentAddress: wallet.address,
+        agentId: 12n,
+        agentCount: 1n,
+        credentials: { nationality: "GBR", olderThan: 18n, ofac },
+      });
+      const { handleVerifyRequest } = await loadModule();
+      const args = { ...signedArgs(), require_ofac: true };
+      const payload = parse(await handleVerifyRequest(args, baseConfig));
+      expect(payload.valid).toBe(expected);
+      if (expected) {
+        expect(payload.credentials.ofac_clear).toBe(true);
+      } else {
+        expect(payload.reason).toMatch(/OFAC/);
+        // Rejected requests are not recorded in the replay cache.
+        verifyMock.mockResolvedValue({
+          valid: true,
+          agentAddress: wallet.address,
+          agentId: 12n,
+          agentCount: 1n,
+          credentials: { olderThan: 18n, ofac: [true, true, true] },
+        });
+        expect(parse(await handleVerifyRequest(args, baseConfig)).valid).toBe(
+          true,
+        );
+      }
+    },
+  );
+
+  it("with require_ofac, rejects when credentials are unavailable", async () => {
+    verifyMock.mockResolvedValue({
+      valid: true,
+      agentAddress: wallet.address,
+      agentId: 12n,
+      agentCount: 1n,
+    });
+    const { handleVerifyRequest } = await loadModule();
+    const payload = parse(
+      await handleVerifyRequest(
+        { ...signedArgs(), require_ofac: true },
+        baseConfig,
+      ),
+    );
+    expect(payload.valid).toBe(false);
+    expect(payload.reason).toMatch(/OFAC/);
   });
 
   it("fails closed when the replay cache is full of live entries", async () => {
@@ -306,7 +367,7 @@ describe("self_verify_agent", () => {
     registry.getAgentCredentials.mockResolvedValue({
       nationality: "\0\0\0",
       olderThan: 21n,
-      ofac: [true, false, false],
+      ofac: [true, true, true],
     });
     registry.getAgentCountForHuman.mockResolvedValue(1n);
   });
@@ -342,6 +403,32 @@ describe("self_verify_agent", () => {
     );
     expect(unlimited.verified).toBe(true);
   });
+
+  it.each([
+    ["passport", [true, true, true], true],
+    ["EU ID card / Aadhaar / KYC", [false, true, true], true],
+    ["document-number check only", [true, false, false], false],
+    ["name and date-of-birth check not passed", [false, false, true], false],
+  ])(
+    "with require_ofac, applies the OFAC rule to %s flags",
+    async (_label, ofac, expected) => {
+      registry.getAgentCredentials.mockResolvedValue({
+        nationality: "\0\0\0",
+        olderThan: 21n,
+        ofac,
+      });
+      const { handleVerifyAgent } = await loadModule();
+      const payload = parse(
+        await handleVerifyAgent(
+          { agent_address: agent, require_ofac: true },
+          baseConfig,
+        ),
+      );
+      expect(payload.verified).toBe(expected);
+      expect(payload.credentials.ofac_clear).toBe(expected);
+      if (!expected) expect(payload.reason).toContain("OFAC");
+    },
+  );
 
   it("reports not verified when the proof is stale or missing", async () => {
     registry.isProofFresh.mockResolvedValue(false);

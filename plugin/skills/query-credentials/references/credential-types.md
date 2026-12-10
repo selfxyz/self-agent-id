@@ -117,17 +117,19 @@ The ZK proof circuit compares the passport's date of birth against the current d
 
 ## OFAC Screening
 
-The `ofac` field (`ofacClean` in agent cards) indicates whether the passport holder passed OFAC (Office of Foreign Assets Control) sanctions screening at the time of registration.
+The `ofac` field (`ofacClean` in agent cards) indicates whether the document holder passed OFAC (Office of Foreign Assets Control) sanctions screening at the time of registration.
 
 ### How It Works
 
 When a verification config with OFAC enabled is selected (configs `'3'`, `'4'`, or `'5'`), the holder is checked against the OFAC sanctions list three ways (Self's `bool[3] ofac` order):
 
-- **`ofac[0]`** — passport (document) number
-- **`ofac[1]`** — name and date of birth
-- **`ofac[2]`** — name and year of birth
+- **`ofac[0]`** — passport (document) number. Only run for passports; always `false` for EU ID cards, Aadhaar and KYC documents.
+- **`ofac[1]`** — name and date of birth (all document types)
+- **`ofac[2]`** — name and year of birth (all document types)
 
-If the holder matches, Hub V2 rejects the proof and nothing is registered. A `true` flag means that check passed. The SDK (`requireOFAC()`), the MCP tools (`ofac_clear`) and agent cards (`ofacClean`) all read `ofac[0]`; Self sets `ofac[0]` to `false` for non-passport documents (e.g. EU ID cards), so those holders fail `ofac[0]`-based checks.
+If the holder matches, Hub V2 rejects the proof and nothing is registered. A `true` flag means that check passed, so a passport registered under an OFAC config stores `[true, true, true]` and the other document types store `[false, true, true]`.
+
+"OFAC passed" is therefore `ofac[1] && ofac[2]`: both name-based checks, which run for every document type. The SDK (`requireOFAC()` and the exported `isOfacClear()` helper), the MCP tools (`ofac_clear`) and agent cards (`ofacClean`) all apply this rule. Do not require `ofac[0]`: the document type is not stored on-chain, and requiring it rejects every non-passport holder.
 
 ### Important Notes
 
@@ -304,7 +306,7 @@ contract MyAgentGatedService {
         if (registry.getProofProvider(agentId) != selfProvider) return false;
 
         ISelfAgentRegistry.AgentCredentials memory creds = registry.getAgentCredentials(agentId);
-        bool ofacClean = creds.ofac[0]; // same flag the SDK and MCP check
+        bool ofacClean = creds.ofac[1] && creds.ofac[2]; // same rule as the SDK and MCP
         return creds.olderThan >= 18 && ofacClean;
     }
 }
