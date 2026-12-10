@@ -201,7 +201,7 @@ function usage(): string {
     "Commands:",
     "  register init    Create a local registration session (--mode linked | wallet-free)",
     "  register open    Print the QR code URL for the human to scan with the Self app",
-    "  register wait    Wait for on-chain verification",
+    "  register wait    Wait for on-chain verification (a fresh human proof)",
     "  register status  Show current session status",
     "  register export  Export generated agent private key (explicit unsafe flag required)",
     "  deregister init  Create a local deregistration session (--mode linked | wallet-free)",
@@ -795,26 +795,88 @@ function commandOpen(flags: FlagMap): void {
   }
 }
 
+/** Result of one registry poll for a CLI session's agent. */
+interface OnChainPoll {
+  /**
+   * The agent key maps to an agent (`getAgentId != 0`) with a human proof
+   * (`hasHumanProof`); the proof may have expired. Not `isVerifiedAgent`,
+   * which also requires a fresh proof.
+   */
+  registered: boolean;
+  /** `registered && isProofFresh(agentId)`: false when the freshness read fails. */
+  verified: boolean;
+  /** On-chain agent ID as a decimal string ("0" when not registered). */
+  agentId: string;
+  /** Why a registered agent is not reported as verified, if it is not. */
+  notVerifiedReason?: string;
+}
+
 /**
- * Queries the on-chain registry to check whether the agent is verified and
- * retrieve its token ID.
+ * Queries the on-chain registry for the session's agent: its token ID
+ * (`getAgentId`), whether it is registered (non-zero ID with `hasHumanProof`)
+ * and, for a registered agent, whether its human proof is still fresh
+ * (`isProofFresh`).
+ *
+ * An expired proof, or a failed freshness read, is reported as not verified
+ * (fails closed).
  *
  * @param session - CLI session containing network and agent address info.
- * @returns Object with `verified` status and `agentId` token ID string.
- * @throws If an RPC call fails.
+ * @returns Registration and verification status plus the agent ID.
+ * @throws If the `getAgentId` or `hasHumanProof` RPC call fails.
  */
-async function pollOnChain(
-  session: CliSession,
-): Promise<{ verified: boolean; agentId: string }> {
+async function pollOnChain(session: CliSession): Promise<OnChainPoll> {
   const provider = new ethers.JsonRpcProvider(session.network.rpcUrl);
+  try {
+    return await readOnChainStatus(session, provider);
+  } finally {
+    // One provider per poll; release it so polls do not accumulate providers.
+    provider.destroy();
+  }
+}
+
+/**
+ * Reads the session agent's registration and proof freshness through `provider`.
+ *
+ * @param session - CLI session containing network and agent address info.
+ * @param provider - Provider for the session's network.
+ * @returns See {@link pollOnChain}.
+ */
+async function readOnChainStatus(
+  session: CliSession,
+  provider: ethers.JsonRpcProvider,
+): Promise<OnChainPoll> {
   const registry = typedRegistry(session.network.registryAddress, provider);
   const agentKey = expectedAgentKeyHex(session.registration.agentAddress);
-  const [verified, agentIdRaw] = await Promise.all([
-    registry.isVerifiedAgent(agentKey),
-    registry.getAgentId(agentKey),
-  ]);
-  const agentId = BigInt(agentIdRaw).toString();
-  return { verified: Boolean(verified), agentId };
+  // "Registered" is getAgentId != 0 && hasHumanProof, not isVerifiedAgent:
+  // isVerifiedAgent also requires a fresh proof, which would hide the
+  // expired-proof case below.
+  const agentIdBig = BigInt(await registry.getAgentId(agentKey));
+  const agentId = agentIdBig.toString();
+  const registered =
+    agentIdBig !== 0n && Boolean(await registry.hasHumanProof(agentIdBig));
+  if (!registered) {
+    return { registered, verified: false, agentId };
+  }
+
+  try {
+    if (await registry.isProofFresh(agentIdBig)) {
+      return { registered, verified: true, agentId };
+    }
+    return {
+      registered,
+      verified: false,
+      agentId,
+      notVerifiedReason: `agent ${agentId} is registered but its human proof has expired`,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      registered,
+      verified: false,
+      agentId,
+      notVerifiedReason: `agent ${agentId} is registered but proof freshness could not be read: ${detail}`,
+    };
+  }
 }
 
 /**
@@ -839,6 +901,13 @@ async function commandDeregisterWait(flags: FlagMap): Promise<void> {
  * Core wait command shared by register and deregister flows. Optionally prints
  * the QR code URL, then polls the on-chain registry until the operation
  * completes or times out.
+ *
+ * Registration completes only once the agent is registered (`getAgentId != 0`
+ * and `hasHumanProof`) with a fresh human proof (`isProofFresh`); a registered
+ * agent whose proof has expired, or whose freshness cannot be read, is never
+ * reported as verified and the wait ends in a timeout that names the reason.
+ * Deregistration completes only once `getAgentId` returns 0, so an agent whose
+ * proof merely expired is not reported as deregistered.
  *
  * A timeout exits with code 2 and leaves the session's stage unchanged (only
  * `lastError` is recorded); the session is marked "expired" only once its
@@ -876,18 +945,29 @@ async function commandWait(flags: FlagMap): Promise<void> {
 
   const deadline = Date.now() + timeoutSeconds * 1000;
   let lastPollError = "";
+  // Why the last completed poll did not count as verified (register only).
+  let lastNotVerifiedReason = "";
+  let polled = false;
 
   while (Date.now() < deadline) {
+    // A poll started this close to the deadline would only be cut short.
+    if (polled && deadline - Date.now() < MIN_POLL_WINDOW_MS) break;
+    polled = true;
     try {
       // Bound each poll by the deadline: an unreachable RPC can stall forever.
-      const { verified, agentId } = await withDeadline(
-        pollOnChain(session),
-        deadline,
-      );
+      const { registered, verified, agentId, notVerifiedReason } =
+        await withDeadline(pollOnChain(session), deadline);
+      // Registration completes only with a fresh proof; a registered agent
+      // whose proof is expired (or unreadable) keeps polling and is reported
+      // on timeout, never as verified.
+      if (operation === "register" && notVerifiedReason) {
+        lastPollError = notVerifiedReason;
+        lastNotVerifiedReason = notVerifiedReason;
+      }
       const reachedTarget =
         operation === "register"
-          ? verified && BigInt(agentId) > 0n
-          : !verified && BigInt(agentId) === 0n;
+          ? verified
+          : !registered && BigInt(agentId) === 0n;
       if (reachedTarget) {
         session.state.stage =
           operation === "register"
@@ -907,7 +987,11 @@ async function commandWait(flags: FlagMap): Promise<void> {
         return;
       }
     } catch (err) {
-      lastPollError = err instanceof Error ? err.message : String(err);
+      // A poll cut short by the wait deadline says nothing new; keep the
+      // reason a completed poll gave (e.g. an expired proof) instead.
+      if (!(err instanceof DeadlineError && lastNotVerifiedReason)) {
+        lastPollError = err instanceof Error ? err.message : String(err);
+      }
     }
 
     await new Promise((r) =>
@@ -935,13 +1019,24 @@ async function commandWait(flags: FlagMap): Promise<void> {
   );
 }
 
+/** Minimum time left before the wait deadline for another poll to start. */
+const MIN_POLL_WINDOW_MS = 100;
+
+/** Rejection used by {@link withDeadline} when the deadline passes first. */
+class DeadlineError extends Error {
+  constructor() {
+    super("RPC call did not complete before the timeout");
+    this.name = "DeadlineError";
+  }
+}
+
 /**
  * Settle with `promise`, or reject once `deadline` passes.
  *
  * @param promise - Work to wait for.
  * @param deadline - Epoch milliseconds after which to give up.
  * @returns What `promise` resolves to.
- * @throws What `promise` rejects with, or a timeout error at the deadline.
+ * @throws What `promise` rejects with, or a {@link DeadlineError} at the deadline.
  */
 async function withDeadline<T>(
   promise: Promise<T>,
@@ -950,7 +1045,7 @@ async function withDeadline<T>(
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error("RPC call did not complete before the timeout")),
+      () => reject(new DeadlineError()),
       Math.max(0, deadline - Date.now()),
     );
   });
