@@ -121,7 +121,7 @@ Have the MCP server perform the full signed HTTP request.
 }
 ```
 
-The response body is capped at 10 KB. If the response exceeds this limit, the `truncated` flag is set to `true`. Requests to localhost / private / reserved networks are blocked, and redirects (max 3) are followed only to allowed targets.
+The response body is capped at 10 KB. If the response exceeds this limit, the `truncated` flag is set to `true`. Requests to localhost / private / reserved networks are blocked, and redirects (max 3) are followed only to allowed targets. Every hop is re-checked, re-signed for its own URL, and connects to the address that passed the check (the hostname is still used for TLS and the `Host` header).
 
 ## Using SDK (TypeScript)
 
