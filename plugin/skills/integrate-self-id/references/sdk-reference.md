@@ -305,7 +305,7 @@ const verifier = SelfAgentVerifier.create()
 | `.replayProtection(on?)`           | Replay detection (default on)        |
 | `.includeCredentials()`            | Include credentials in the result    |
 | `.maxAge(ms)`                      | Max timestamp age (default 5 min)    |
-| `.cacheTtl(ms)`                    | On-chain cache TTL (default 1 min)   |
+| `.cacheTtl(ms)`                    | On-chain cache TTL (default 10 s)    |
 | `.build()`                         | Construct the verifier               |
 
 ### Methods

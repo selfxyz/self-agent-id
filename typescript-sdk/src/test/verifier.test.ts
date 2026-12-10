@@ -15,7 +15,12 @@ import {
   verifyAgent,
 } from "../SelfAgentVerifier";
 import { SelfAgent } from "../SelfAgent";
-import { HEADERS, REAUTH_BASE_URL, REGISTRY_ABI } from "../constants";
+import {
+  DEFAULT_CACHE_TTL_MS,
+  HEADERS,
+  REAUTH_BASE_URL,
+  REGISTRY_ABI,
+} from "../constants";
 
 // ---------------------------------------------------------------------------
 // Test constants
@@ -570,6 +575,128 @@ describe("SelfAgentVerifier", () => {
         "after clearCache, registry should be called again",
       );
     });
+
+    it("defaults to a 10 second TTL", () => {
+      assert.equal(DEFAULT_CACHE_TTL_MS, 10_000);
+      const verifier = createVerifierWithMock();
+      assert.equal(
+        (verifier as unknown as { cacheTtlMs: number }).cacheTtlMs,
+        10_000,
+      );
+    });
+
+    it("re-reads the registry once a cached entry is older than the TTL", async (t) => {
+      let now = 1_700_000_000_000;
+      t.mock.method(Date, "now", () => now);
+      let statusReads = 0;
+      let providerReads = 0;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false, cacheTtlMs: 5_000 },
+        {
+          isVerifiedAgent: async () => {
+            statusReads++;
+            return true;
+          },
+          selfProofProvider: async () => {
+            providerReads++;
+            return SELF_PROVIDER;
+          },
+        },
+      );
+
+      await signAndVerify(verifier);
+      assert.equal(statusReads, 1);
+      assert.equal(providerReads, 1);
+
+      now += 4_999;
+      await signAndVerify(verifier);
+      assert.equal(statusReads, 1, "entry is still fresh within the TTL");
+      assert.equal(providerReads, 1, "provider is still fresh within the TTL");
+
+      now += 1;
+      await signAndVerify(verifier);
+      assert.equal(statusReads, 2, "entry expires at the TTL");
+      assert.equal(providerReads, 2, "provider expires with the same TTL");
+    });
+
+    it("picks up a deregistered agent once the default TTL elapses", async (t) => {
+      let now = 1_700_000_000_000;
+      t.mock.method(Date, "now", () => now);
+      let registered = true;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false },
+        { isVerifiedAgent: async () => registered },
+      );
+
+      assert.equal((await signAndVerify(verifier)).valid, true);
+
+      registered = false;
+      now += 10_000;
+      const result = await signAndVerify(verifier);
+      assert.equal(result.valid, false);
+      assert.equal(result.error, "Agent not verified on-chain");
+    });
+
+    it("picks up a Self provider change once the TTL elapses", async (t) => {
+      let now = 1_700_000_000_000;
+      t.mock.method(Date, "now", () => now);
+      let selfProvider = SELF_PROVIDER;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false, cacheTtlMs: 1_000 },
+        { selfProofProvider: async () => selfProvider },
+      );
+
+      assert.equal((await signAndVerify(verifier)).valid, true);
+
+      selfProvider = "0x2222222222222222222222222222222222222222";
+      now += 1_000;
+      assert.equal((await signAndVerify(verifier)).valid, false);
+    });
+
+    it("cacheTtlMs 0 reads the registry on every verify and stores nothing", async () => {
+      let statusReads = 0;
+      let providerReads = 0;
+      let registered = true;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false, cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            statusReads++;
+            return registered;
+          },
+          selfProofProvider: async () => {
+            providerReads++;
+            return SELF_PROVIDER;
+          },
+        },
+      );
+
+      assert.equal((await signAndVerify(verifier)).valid, true);
+      assert.equal((await signAndVerify(verifier)).valid, true);
+      assert.equal(statusReads, 2);
+      assert.equal(providerReads, 2);
+
+      const internals = verifier as unknown as {
+        cache: Map<string, unknown>;
+        selfProviderCache: unknown;
+      };
+      assert.equal(internals.cache.size, 0);
+      assert.equal(internals.selfProviderCache, null);
+
+      registered = false;
+      assert.equal((await signAndVerify(verifier)).valid, false);
+      assert.equal(statusReads, 3);
+    });
+
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      it(`rejects cacheTtlMs ${String(bad)} at construction`, () => {
+        assert.throws(
+          () => new SelfAgentVerifier({ cacheTtlMs: bad }),
+          (err: unknown) =>
+            err instanceof RangeError && /cacheTtlMs must be/.test(err.message),
+        );
+      });
+    }
   });
 
   // ── 21. Provider RPC error fails closed ────────────────────────────
