@@ -23,6 +23,8 @@ const registry = {
   selfProofProvider: vi.fn(),
   agentRegisteredAt: vi.fn(),
   getAgentCredentials: vi.fn(),
+  agentConfigId: vi.fn(),
+  configIds: vi.fn(),
   getAgentCountForHuman: vi.fn(),
 };
 const typedRegistryMock = vi.fn((..._args: unknown[]) => registry);
@@ -110,6 +112,10 @@ async function loadModule() {
 
 describe("self_verify_request", () => {
   beforeEach(() => {
+    registry.agentConfigId.mockResolvedValue("0xconfig4"); // 18+ with OFAC
+    registry.configIds.mockImplementation(
+      async (index: bigint) => `0xconfig${index}`,
+    );
     verifyMock.mockReset();
     verifyMock.mockResolvedValue({
       valid: true,
@@ -312,6 +318,31 @@ describe("self_verify_request", () => {
     },
   );
 
+  it("with require_ofac, rejects passing name checks from a config that does not enforce OFAC", async () => {
+    registry.agentConfigId.mockResolvedValue("0xconfig0");
+    verifyMock.mockResolvedValue({
+      valid: true,
+      agentAddress: wallet.address,
+      agentId: 12n,
+      agentCount: 1n,
+      credentials: { olderThan: 18n, ofac: [false, true, true] },
+    });
+    const { handleVerifyRequest } = await loadModule();
+    const rejected = parse(
+      await handleVerifyRequest(
+        { ...signedArgs(), require_ofac: true },
+        baseConfig,
+      ),
+    );
+    expect(rejected.valid).toBe(false);
+    expect(rejected.reason).toMatch(/OFAC/);
+    const informational = parse(
+      await handleVerifyRequest(signedArgs("/other"), baseConfig),
+    );
+    expect(informational.valid).toBe(true);
+    expect(informational.credentials.ofac_clear).toBe(false);
+  });
+
   it("with require_ofac, rejects when credentials are unavailable", async () => {
     verifyMock.mockResolvedValue({
       valid: true,
@@ -419,6 +450,10 @@ describe("self_verify_agent", () => {
   const agent = "0x00000000000000000000000000000000000000bb";
 
   beforeEach(() => {
+    registry.agentConfigId.mockResolvedValue("0xconfig4"); // 18+ with OFAC
+    registry.configIds.mockImplementation(
+      async (index: bigint) => `0xconfig${index}`,
+    );
     registry.getAgentId.mockResolvedValue(5n);
     registry.hasHumanProof.mockResolvedValue(true);
     registry.isProofFresh.mockResolvedValue(true);
@@ -492,6 +527,25 @@ describe("self_verify_agent", () => {
       if (!expected) expect(payload.reason).toContain("OFAC");
     },
   );
+
+  it("with require_ofac, rejects passing name checks from a config that does not enforce OFAC", async () => {
+    registry.agentConfigId.mockResolvedValue("0xconfig0");
+    registry.getAgentCredentials.mockResolvedValue({
+      nationality: "GBR",
+      olderThan: 21n,
+      ofac: [false, true, true],
+    });
+    const { handleVerifyAgent } = await loadModule();
+    const payload = parse(
+      await handleVerifyAgent(
+        { agent_address: agent, require_ofac: true },
+        baseConfig,
+      ),
+    );
+    expect(payload.verified).toBe(false);
+    expect(payload.credentials.ofac_clear).toBe(false);
+    expect(payload.reason).toContain("OFAC");
+  });
 
   it("reports not verified when the proof is stale or missing", async () => {
     registry.isProofFresh.mockResolvedValue(false);

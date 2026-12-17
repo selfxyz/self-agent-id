@@ -265,6 +265,7 @@ describe("buildAgentCard", () => {
     throwOnCredentials?: boolean;
     hasHumanProof?: boolean;
     ofac?: boolean[];
+    agentConfigId?: () => Promise<string>;
   }) {
     return {
       hasHumanProof: async () => options?.hasHumanProof ?? true,
@@ -283,6 +284,8 @@ describe("buildAgentCard", () => {
             olderThan: 21n,
             ofac: options?.ofac ?? [true, true, true],
           }),
+      agentConfigId: options?.agentConfigId ?? (async () => "0xconfig4"),
+      configIds: async (index: bigint) => `0xconfig${index}`,
       getAddress: async () => REGISTRY_ADDRESS,
       runner: {
         provider: {
@@ -355,6 +358,29 @@ describe("buildAgentCard", () => {
         card.selfProtocol?.credentials?.ofacClean,
         expected ? true : undefined,
       );
+    });
+  }
+
+  for (const [label, agentConfigId] of [
+    ["the config does not enforce OFAC", async () => "0xconfig0"],
+    [
+      "the config cannot be read",
+      async () => {
+        throw new Error("rpc down");
+      },
+    ],
+  ] as [string, () => Promise<string>][]) {
+    it(`does not claim OFAC screening when ${label}`, async () => {
+      const card = await buildAgentCard(
+        1,
+        createMockRegistry({ ofac: [false, true, true], agentConfigId }),
+        createMockProvider(),
+        { name: "TestAgent" },
+      );
+
+      assert.equal(card.selfProtocol?.trustModel.ofacScreened, false);
+      assert.equal(card.selfProtocol?.credentials?.ofacClean, undefined);
+      assert.equal(card.selfProtocol?.credentials?.olderThan, 21);
     });
   }
 

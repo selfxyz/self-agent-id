@@ -70,11 +70,13 @@ function agentState(overrides: Record<string, unknown> = {}) {
       olderThan: 0n,
       ofac: [false, false, false],
     },
+    agentConfigId: "0xconfig4", // 18+ with OFAC
     ...overrides,
   };
   for (const [name, value] of Object.entries(values)) {
     registry[name] = vi.fn().mockResolvedValue(value);
   }
+  registry.configIds = vi.fn(async (index: bigint) => `0xconfig${index}`);
 }
 
 /**
@@ -292,11 +294,13 @@ describe("lookup and verify intents", () => {
   });
 
   it.each([
-    ["passport", [true, true, true], "Yes"],
-    ["EU ID card / Aadhaar / KYC", [false, true, true], "Yes"],
-    ["document-number check only", [true, false, false], "No"],
-  ])("reports OFAC screened for %s flags", async (_label, ofac, expected) => {
+    ["passport", [true, true, true], "0xconfig4", "Yes"],
+    ["EU ID card / Aadhaar / KYC", [false, true, true], "0xconfig4", "Yes"],
+    ["document-number check only", [true, false, false], "0xconfig4", "No"],
+    ["not OFAC-enforced", [false, true, true], "0xconfig0", "No"],
+  ])("reports OFAC screened for %s", async (_label, ofac, config, expected) => {
     agentState({
+      agentConfigId: config,
       getAgentCredentials: {
         issuingState: "",
         name: [],

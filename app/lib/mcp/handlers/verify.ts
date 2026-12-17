@@ -126,12 +126,15 @@ export async function handleVerifyAgent(
       registry.agentRegisteredAt(agentId),
       registry.getAgentCredentials(agentId),
     ]);
-    const agentCount = await registry.getAgentCountForHuman(nullifier);
+    const [agentCount, ofacClear] = await Promise.all([
+      registry.getAgentCountForHuman(nullifier),
+      isOfacClear(registry, agentId, rawCredentials.ofac),
+    ]);
 
     const credentials = {
       nationality: disclosed(rawCredentials.nationality),
       older_than: Number(rawCredentials.olderThan),
-      ofac_clear: isOfacClear(rawCredentials.ofac),
+      ofac_clear: ofacClear,
     };
     const isSelfProvider =
       proofProvider.toLowerCase() === selfProvider.toLowerCase();
@@ -231,8 +234,8 @@ function getVerifier(
     maxAgentsPerHuman: policy.max_agents_per_human,
     minimumAge: policy.require_age > 0 ? policy.require_age : undefined,
     // OFAC is checked in handleVerifyRequest with isOfacClear: the published
-    // SDK's requireOFACPassed reads only ofac[0] (passport number), which the
-    // hub never sets for ID card, Aadhaar or KYC documents.
+    // SDK's (<= 0.4.0) requireOFACPassed reads only ofac[0] (passport number),
+    // which the hub never sets for ID card, Aadhaar or KYC documents.
     requireOFACPassed: false,
   });
   if (verifierCache.size >= 64) verifierCache.clear();
@@ -401,7 +404,15 @@ export async function handleVerifyRequest(
     if (!result.valid) {
       return invalid(result.error || "Verification failed", recovered);
     }
-    if (policy.require_ofac && !isOfacClear(result.credentials?.ofac)) {
+    const ofacClear = await isOfacClear(
+      typedRegistry(
+        NETWORKS[policy.network].registryAddress,
+        new ethers.JsonRpcProvider(rpcUrlFor(config, policy.network)),
+      ),
+      result.agentId,
+      result.credentials?.ofac,
+    );
+    if (policy.require_ofac && !ofacClear) {
       return invalid("Agent's human did not pass OFAC screening", recovered);
     }
 
@@ -421,7 +432,7 @@ export async function handleVerifyRequest(
         ? {
             nationality: disclosed(result.credentials.nationality),
             older_than: Number(result.credentials.olderThan),
-            ofac_clear: isOfacClear(result.credentials.ofac),
+            ofac_clear: ofacClear,
           }
         : undefined,
       network: policy.network,

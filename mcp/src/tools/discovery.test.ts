@@ -124,6 +124,7 @@ describe("self_lookup_agent", () => {
           nationality: "\0\0\0",
           olderThan: 18,
           ofac: [true, true, true],
+          ofacClear: true,
         },
       }),
     );

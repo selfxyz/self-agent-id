@@ -55,7 +55,6 @@ import {
   type AgentTarget,
 } from "@/lib/agent-read";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { isOfacClear } from "@/lib/ofac";
 import { MODES_REQUIRING_HUMAN, normalizeMode } from "@/lib/registration-modes";
 import { decryptSession } from "@/lib/session-token";
 import { POST as registerPOST } from "@/app/api/agent/register/route";
@@ -930,7 +929,11 @@ async function handleLookup(target: AgentTarget): Promise<Reply> {
     const strength = state.hasHumanProof
       ? await readProviderStrength(rpc, state.proofProvider)
       : { verificationStrength: 0, strengthLabel: "None" };
-    const credentials = publicCredentials(rawCredentials);
+    const credentials = await publicCredentials(
+      registry,
+      target.agentId,
+      rawCredentials,
+    );
     const network = networkOf(target);
     const { daysUntilExpiry, isExpiringSoon } = expiryInfo(
       state.proofExpiresAt,
@@ -945,7 +948,7 @@ async function handleLookup(target: AgentTarget): Promise<Reply> {
         `- Verification: ${strength.strengthLabel} (${strength.verificationStrength})`,
         `- Nationality: ${credentials.nationality ?? "Not disclosed"}`,
         `- Age verified: ${credentials.olderThan > 0 ? `${credentials.olderThan}+` : "No"}`,
-        `- OFAC screened: ${isOfacClear(credentials.ofac) ? "Yes" : "No"}`,
+        `- OFAC screened: ${credentials.ofacClear ? "Yes" : "No"}`,
         `- Registered at block: ${state.registeredAtBlock}`,
         ...(state.proofExpiresAt
           ? [

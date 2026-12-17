@@ -59,11 +59,13 @@ function liveAgent(overrides: Record<string, unknown> = {}) {
     getAgentCountForHuman: 3n,
     balanceOf: 0n,
     getAgentId: 0n,
+    agentConfigId: "0xconfig4", // 18+ with OFAC
     ...overrides,
   };
   for (const [name, value] of Object.entries(values)) {
     registry[name] = vi.fn().mockResolvedValue(value);
   }
+  registry.configIds = vi.fn(async (index: bigint) => `0xconfig${index}`);
 }
 
 /** Stub the registry with a burned (or never-minted) agent: zero key, no proof. */
@@ -247,10 +249,31 @@ describe("agent info route", () => {
         nationality: null,
         olderThan: 0,
         ofac: [false, false, false],
+        ofacClear: false,
       },
       network: "mainnet",
     });
   });
+
+  it.each([
+    ["0xconfig4", true],
+    ["0xconfig0", false],
+  ])(
+    "reports ofacClear for flags stored under %s",
+    async (config, expected) => {
+      liveAgent({ agentConfigId: config }); // flags: [false, true, true]
+      const params = { chainId: "42220", agentId: "5" };
+      const info = await jsonBody<Record<string, any>>(
+        await get(PER_AGENT_ROUTES.info, params),
+      );
+      expect(info.credentials.ofacClear).toBe(expected);
+      const card = await jsonBody<Record<string, any>>(
+        await get(PER_AGENT_ROUTES.cards, params),
+      );
+      expect(card.selfProtocol.trustModel.ofacScreened).toBe(expected);
+      expect(card.selfProtocol.credentials.ofacClean).toBe(expected);
+    },
+  );
 });
 
 describe("agent verify route", () => {

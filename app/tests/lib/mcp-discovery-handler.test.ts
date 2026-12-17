@@ -120,6 +120,7 @@ describe("mcp discovery handlers", () => {
           nationality: "\0\0\0",
           olderThan: 18,
           ofac: [true, true, true],
+          ofacClear: true,
         },
       }),
     );
@@ -189,17 +190,14 @@ describe("mcp utils", () => {
     );
   });
 
-  it("reports OFAC clear from the name-based checks for every document type", () => {
-    for (const ofac of [
-      [true, true, true],
-      [false, true, true],
-    ]) {
-      expect(formatCredentialsSummary({ ofac }, true)).toBe(
-        "Verified human, OFAC clear",
-      );
-    }
-    for (const ofac of [[true, false, false], [false, true, false], [true]]) {
-      expect(formatCredentialsSummary({ ofac }, true)).toBe("Verified human");
-    }
+  it("reports OFAC clear only from the API's verdict, not the raw flags", () => {
+    expect(formatCredentialsSummary({ ofacClear: true }, true)).toBe(
+      "Verified human, OFAC clear",
+    );
+    const rawFlagsOnly = { ofac: [true, true, true] } as object;
+    expect(formatCredentialsSummary(rawFlagsOnly, true)).toBe("Verified human");
+    expect(formatCredentialsSummary({ ofacClear: false }, true)).toBe(
+      "Verified human",
+    );
   });
 });

@@ -278,14 +278,23 @@ export async function readProviderStrength(
 /**
  * Pick the public subset of ZK-attested credentials.
  *
+ * @param registry - Registry contract (read for the agent's OFAC config).
+ * @param agentId - Agent the credentials belong to.
  * @param c - Credentials from getAgentCredentials.
- * @returns `{ nationality, olderThan, ofac }`, undisclosed nationality as null.
+ * @returns `{ nationality, olderThan, ofac, ofacClear }`, undisclosed
+ *   nationality as null. `ofac` is the raw flags; `ofacClear` is the verdict.
+ * @throws On RPC errors.
  */
-export function publicCredentials(c: AgentCredentials) {
+export async function publicCredentials(
+  registry: TypedRegistryContract,
+  agentId: bigint,
+  c: AgentCredentials,
+) {
   return {
     nationality: disclosed(c.nationality),
     olderThan: Number(c.olderThan),
     ofac: [...c.ofac],
+    ofacClear: await isOfacClear(registry, agentId, c.ofac),
   };
 }
 
@@ -318,11 +327,12 @@ export async function buildAgentCard(
     registry.getAgentMetadata(target.agentId),
     registry.getAgentCredentials(target.agentId),
   ]);
-  const [strength, providerName] = await Promise.all([
+  const [strength, providerName, creds] = await Promise.all([
     readProviderStrength(rpc, state.proofProvider),
     state.proofProvider === ethers.ZeroAddress
       ? Promise.resolve("unknown")
       : typedProvider(state.proofProvider, rpc).providerName(),
+    publicCredentials(registry, target.agentId, credentials),
   ]);
 
   let declared: Record<string, unknown> = {};
@@ -335,7 +345,6 @@ export async function buildAgentCard(
     // No metadata, or not JSON: the card is built from contract state alone.
   }
 
-  const creds = publicCredentials(credentials);
   const services: unknown[] = Array.isArray(declared.services)
     ? declared.services
     : [];
@@ -375,14 +384,14 @@ export async function buildAgentCard(
       trustModel: {
         proofType: strength.strengthLabel,
         sybilResistant: state.hasHumanProof,
-        ofacScreened: isOfacClear(creds.ofac),
+        ofacScreened: creds.ofacClear,
         minimumAgeVerified: creds.olderThan,
       },
       credentials: {
         nationality: creds.nationality,
         issuingState: disclosed(credentials.issuingState),
         olderThan: creds.olderThan,
-        ofacClean: isOfacClear(creds.ofac),
+        ofacClean: creds.ofacClear,
         hasName: credentials.name.some((n) => disclosed(n) !== null),
         hasDateOfBirth: disclosed(credentials.dateOfBirth) !== null,
         hasGender: disclosed(credentials.gender) !== null,

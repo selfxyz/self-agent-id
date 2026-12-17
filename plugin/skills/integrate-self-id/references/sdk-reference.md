@@ -147,7 +147,7 @@ const creds = await agent.getCredentials(); // registry struct, or undefined if 
 | `olderThan`    | `bigint`     | Verified age threshold (0, 18, or 21)                 |
 | `ofac`         | `boolean[3]` | OFAC checks passed [passport no., name+DOB, name+YOB] |
 
-`ofac[0]` (passport number) is only checked for passports and is always `false` for EU ID cards, Aadhaar and KYC documents. Use `isOfacClear(credentials.ofac)` (exported by the SDK; true when `ofac[1] && ofac[2]`), which is the rule `.requireOFAC()` applies, rather than reading `ofac[0]`.
+Don't read the `ofac` flags directly. `ofac[0]` is always `false` for EU ID cards, Aadhaar and KYC documents, and the flags are stored even when the agent's config did not enforce OFAC. Use `ofacClear` on the verification result (`req.agent.ofacClear`), or `await isOfacClear(registry, agentId, credentials.ofac)`. Both apply the `.requireOFAC()` rule: registered under an OFAC config (3-5), and `ofac[1] && ofac[2]`.
 
 ---
 

@@ -2,45 +2,91 @@
 // SPDX-License-Identifier: BUSL-1.1
 // NOTE: Converts to Apache-2.0 on 2029-06-11 per LICENSE.
 
-/** Tests for `isOfacClear` across the flag layouts Self Hub V2 reports per document type. */
+/** Tests for isOfacClear: hub flag layouts per document type, and the config the agent registered under. */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { isOfacClear } from "../ofac";
 
+/** Config ID the fake registry returns for an index. */
+const configId = (index: number) => "0x" + String(index + 1).repeat(64);
+const NO_CONFIG = "0x" + "0".repeat(64);
+
+/**
+ * Fake registry whose agent is registered under one config.
+ *
+ * @param agentConfig - Stored config ID of the agent.
+ * @returns The two config getters.
+ */
+function registryWith(agentConfig: string) {
+  return {
+    agentConfigId: async () => agentConfig,
+    configIds: async (index: bigint) => configId(Number(index)),
+  };
+}
+
+const PASSED: [string, boolean[]][] = [
+  ["passport", [true, true, true]],
+  ["EU ID card / Aadhaar / KYC", [false, true, true]],
+];
+const NOT_PASSED: [string, boolean[] | undefined | null][] = [
+  ["document-number check only", [true, false, false]],
+  ["name and date-of-birth check not passed", [true, false, true]],
+  ["name and year-of-birth check not passed", [true, true, false]],
+  ["all false", [false, false, false]],
+  ["too short", [true, true]],
+  ["empty", []],
+  ["undefined", undefined],
+  ["null", null],
+];
+
 describe("isOfacClear", () => {
-  // Layouts the hub stores when every OFAC check it runs has passed.
-  it("accepts a passport with all three checks passed", () => {
-    assert.equal(isOfacClear([true, true, true]), true);
+  for (const [label, ofac] of PASSED) {
+    it(`accepts ${label} flags only under the OFAC configs 3-5`, async () => {
+      for (let i = 0; i < 6; i++) {
+        assert.equal(
+          await isOfacClear(registryWith(configId(i)), 1n, ofac),
+          i >= 3,
+        );
+      }
+    });
+
+    it(`rejects ${label} flags when the agent has no stored or a foreign config`, async () => {
+      assert.equal(await isOfacClear(registryWith(NO_CONFIG), 1n, ofac), false);
+      assert.equal(
+        await isOfacClear(registryWith("0x" + "f".repeat(64)), 1n, ofac),
+        false,
+      );
+    });
+  }
+
+  for (const [label, ofac] of NOT_PASSED) {
+    it(`rejects ${label} flags even under an OFAC config`, async () => {
+      assert.equal(
+        await isOfacClear(registryWith(configId(4)), 1n, ofac),
+        false,
+      );
+    });
+  }
+
+  it("does not match an unset config against an unset registry slot", async () => {
+    const registry = {
+      agentConfigId: async () => NO_CONFIG,
+      configIds: async () => NO_CONFIG,
+    };
+    assert.equal(await isOfacClear(registry, 1n, [true, true, true]), false);
   });
 
-  it("accepts EU ID card / Aadhaar / KYC flags (no document-number check)", () => {
-    assert.equal(isOfacClear([false, true, true]), true);
-  });
-
-  // Layouts that do not show a passed screening.
-  it("rejects when only the document-number check is set", () => {
-    assert.equal(isOfacClear([true, false, false]), false);
-  });
-
-  it("rejects when the name and date-of-birth check is not passed", () => {
-    assert.equal(isOfacClear([true, false, true]), false);
-    assert.equal(isOfacClear([false, false, true]), false);
-  });
-
-  it("rejects when the name and year-of-birth check is not passed", () => {
-    assert.equal(isOfacClear([true, true, false]), false);
-    assert.equal(isOfacClear([false, true, false]), false);
-  });
-
-  it("rejects all-false flags", () => {
-    assert.equal(isOfacClear([false, false, false]), false);
-  });
-
-  it("rejects missing or short flag arrays", () => {
-    assert.equal(isOfacClear(undefined), false);
-    assert.equal(isOfacClear(null), false);
-    assert.equal(isOfacClear([]), false);
-    assert.equal(isOfacClear([true, true]), false);
+  it("throws when the config cannot be read", async () => {
+    const registry = {
+      ...registryWith(configId(4)),
+      agentConfigId: async () => {
+        throw new Error("rpc down");
+      },
+    };
+    await assert.rejects(
+      isOfacClear(registry, 1n, [false, true, true]),
+      /rpc down/,
+    );
   });
 });

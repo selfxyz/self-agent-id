@@ -200,6 +200,12 @@ export interface VerificationResult {
   nullifier: bigint;
   /** ZK-attested credentials (only populated when includeCredentials is true) */
   credentials?: AgentCredentials;
+  /**
+   * Whether the human passed an OFAC screening that the hub enforced, the rule
+   * `requireOFAC()` applies. Set with `credentials`; undefined if it could not
+   * be read. Use this rather than the raw `credentials.ofac` flags.
+   */
+  ofacClear?: boolean;
   /** Why verification failed (unset when valid) */
   error?: string;
   /** Milliseconds until the rate limit resets (only set when rate limited) */
@@ -221,6 +227,8 @@ export interface VerifiedAgent {
   agentCount: bigint;
   nullifier: bigint;
   credentials?: AgentCredentials;
+  /** Passed an enforced OFAC screening (see `VerificationResult.ofacClear`). */
+  ofacClear?: boolean;
 }
 
 declare global {
@@ -989,6 +997,15 @@ export class SelfAgentVerifier {
     if (this.includeCredentials && agentId > 0n) {
       credentials = await this.fetchCredentials(agentId);
     }
+    let ofacClear: boolean | undefined;
+    if (credentials) {
+      // undefined on a failed read, which requireOFACPassed rejects below.
+      ofacClear = await isOfacClear(
+        this.registry,
+        agentId,
+        credentials.ofac,
+      ).catch(() => undefined);
+    }
 
     // 10. Credential requirements. Fail closed when a credential policy is
     // configured but the credentials could not be read.
@@ -1027,7 +1044,7 @@ export class SelfAgentVerifier {
         };
       }
 
-      if (this.requireOFACPassed && !isOfacClear(credentials.ofac)) {
+      if (this.requireOFACPassed && ofacClear !== true) {
         return {
           valid: false,
           agentAddress: signerAddress,
@@ -1039,7 +1056,11 @@ export class SelfAgentVerifier {
           proofExpiresAt,
           daysUntilExpiry,
           isExpiringSoon,
-          error: "Agent's human did not pass OFAC screening",
+          ofacClear,
+          error:
+            ofacClear === undefined
+              ? "Agent OFAC screening status unavailable"
+              : "Agent's human did not pass OFAC screening",
         };
       }
 
@@ -1091,6 +1112,7 @@ export class SelfAgentVerifier {
       agentCount,
       nullifier,
       credentials,
+      ofacClear,
       proofExpiresAt,
       daysUntilExpiry,
       isExpiringSoon,
@@ -1486,6 +1508,7 @@ export class SelfAgentVerifier {
         agentCount: result.agentCount,
         nullifier: result.nullifier,
         credentials: result.credentials,
+        ofacClear: result.ofacClear,
       };
       next();
     };

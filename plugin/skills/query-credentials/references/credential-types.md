@@ -48,7 +48,7 @@ function getAgentCredentials(uint256 agentId)
     external view returns (AgentCredentials memory);
 ```
 
-The REST API (`GET /api/agent/info/{chainId}/{agentId}`) returns `credentials: { nationality (or null), olderThan, ofac: [bool, bool, bool] }`; agent cards summarize OFAC as `ofacClean`.
+The REST API (`GET /api/agent/info/{chainId}/{agentId}`) returns `credentials: { nationality (or null), olderThan, ofac: [bool, bool, bool], ofacClear }`; agent cards report `ofacClear` as `ofacClean`.
 
 ---
 
@@ -129,12 +129,20 @@ When a verification config with OFAC enabled is selected (configs `'3'`, `'4'`, 
 
 If the holder matches, Hub V2 rejects the proof and nothing is registered. A `true` flag means that check passed, so a passport registered under an OFAC config stores `[true, true, true]` and the other document types store `[false, true, true]`.
 
-"OFAC passed" is therefore `ofac[1] && ofac[2]`: both name-based checks, which run for every document type. The SDK (`requireOFAC()` and the exported `isOfacClear()` helper), the MCP tools (`ofac_clear`) and agent cards (`ofacClean`) all apply this rule. Do not require `ofac[0]`: the document type is not stored on-chain, and requiring it rejects every non-passport holder.
+"OFAC passed" therefore takes two conditions:
+
+1. The agent is registered under an OFAC config: `agentConfigId(agentId)` equals `configIds(3)`, `configIds(4)` or `configIds(5)`.
+2. `ofac[1] && ofac[2]`: both name-based checks, which run for every document type.
+
+The flags alone are not enough. The registry stores them under every config, but only configs 3-5 reject a failed check, and the document type is not stored on-chain. A passport whose number is on the list, registered under config `'0'` with OFAC disclosed, stores the same `[false, true, true]` as an ID card that passed. Requiring `ofac[0]` is not the fix either: it rejects every non-passport holder.
+
+The SDK (`requireOFAC()`, `ofacClear` on the verification result, and the exported `isOfacClear(registry, agentId, ofac)`), the MCP tools (`ofac_clear`), the REST API (`ofacClear`) and agent cards (`ofacClean`) all apply this rule.
 
 ### Important Notes
 
 - OFAC screening is a **point-in-time** check. It does not automatically update if the holder is later added to a sanctions list.
-- Agents registered with configs `'0'`, `'1'`, or `'2'` (OFAC disabled) will have `ofac` all `false` (`ofacClean: false`) — this indicates "not checked," not "failed screening."
+- Agents registered with configs `'0'`, `'1'`, or `'2'` (OFAC not enforced) always have `ofacClean: false`, even if they disclosed passing flags. This means "not screened," not "failed screening."
+- Agents registered before config tracking have no stored config and also read as `ofacClean: false`. Their proof can't be refreshed in place; they must deregister and register again under an OFAC config.
 - To distinguish "not checked" from "failed," examine the verification config used at registration. An agent with config `'0'` and `ofacClean: false` was never screened. An agent with config `'4'` and `ofacClean: true` was screened and passed.
 - OFAC lists are US-specific. Non-US services should evaluate whether OFAC screening is relevant to their compliance requirements.
 
@@ -198,7 +206,7 @@ interface CardCredentials {
   nationality?: string; // ISO 3166-1 alpha-3, e.g. "USA"
   issuingState?: string;
   olderThan?: number; // 0, 18, or 21
-  ofacClean?: boolean; // OFAC screening result
+  ofacClean?: boolean; // passed an enforced OFAC screening
   hasName?: boolean;
   hasDateOfBirth?: boolean;
   hasGender?: boolean;
@@ -289,6 +297,8 @@ interface ISelfAgentRegistry {
     function isProofFresh(uint256 agentId) external view returns (bool);
     function getProofProvider(uint256 agentId) external view returns (address);
     function getAgentCredentials(uint256 agentId) external view returns (AgentCredentials memory);
+    function agentConfigId(uint256 agentId) external view returns (bytes32);
+    function configIds(uint256 index) external view returns (bytes32);
 }
 
 contract MyAgentGatedService {
@@ -300,14 +310,22 @@ contract MyAgentGatedService {
         selfProvider = _selfProvider;
     }
 
+    /// @dev Same rule as the SDK: registered under a config that enforces OFAC (3-5), and both
+    ///      name checks passed. The flags alone can hide a passport-number match.
+    function _ofacClear(uint256 agentId, bool[3] memory ofac) internal view returns (bool) {
+        bytes32 id = registry.agentConfigId(agentId);
+        bool enforced = id != bytes32(0)
+            && (id == registry.configIds(3) || id == registry.configIds(4) || id == registry.configIds(5));
+        return enforced && ofac[1] && ofac[2];
+    }
+
     /// @notice Fresh Self proof, 18+, OFAC clean
     function meetsRequirements(uint256 agentId) external view returns (bool) {
         if (!registry.hasHumanProof(agentId) || !registry.isProofFresh(agentId)) return false;
         if (registry.getProofProvider(agentId) != selfProvider) return false;
 
         ISelfAgentRegistry.AgentCredentials memory creds = registry.getAgentCredentials(agentId);
-        bool ofacClean = creds.ofac[1] && creds.ofac[2]; // same rule as the SDK and MCP
-        return creds.olderThan >= 18 && ofacClean;
+        return creds.olderThan >= 18 && _ofacClear(agentId, creds.ofac);
     }
 }
 ```

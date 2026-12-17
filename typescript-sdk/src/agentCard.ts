@@ -41,7 +41,7 @@ export interface TrustModel {
   proofType: string;
   /** The agent has an on-chain human proof (`hasHumanProof`), i.e. a nullifier-bound human behind it. */
   sybilResistant: boolean;
-  /** Both name-based OFAC checks passed (see `isOfacClear`). */
+  /** Passed an OFAC screening the hub enforced (see `isOfacClear`). */
   ofacScreened: boolean;
   /** Verified minimum age (`olderThan` from chain): 0, 18 or 21. */
   minimumAgeVerified: number;
@@ -53,7 +53,7 @@ export interface CardCredentials {
   /** Issuing state of the identity document. */
   issuingState?: string;
   olderThan?: number;
-  /** Both name-based OFAC checks passed (see `isOfacClear`). */
+  /** Passed an OFAC screening the hub enforced (see `isOfacClear`). */
   ofacClean?: boolean;
   /** The has* flags say a field was disclosed without revealing its value. */
   hasName?: boolean;
@@ -422,7 +422,13 @@ export async function buildAgentCard(
 
   if (credentials) {
     const olderThan = Number(credentials.olderThan ?? 0);
-    const ofacScreened = isOfacClear(credentials.ofac);
+    // Like the credential read above, a failed config read is not fatal: the
+    // card then does not claim OFAC screening.
+    const ofacScreened = await isOfacClear(
+      registry,
+      BigInt(agentId),
+      credentials.ofac,
+    ).catch(() => false);
 
     trustModel.ofacScreened = ofacScreened;
     trustModel.minimumAgeVerified = olderThan;
