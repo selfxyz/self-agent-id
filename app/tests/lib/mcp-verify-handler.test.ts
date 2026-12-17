@@ -272,22 +272,85 @@ describe("self_verify_request", () => {
   it("fails closed when the replay cache is full of live entries", async () => {
     const { recordRequest } = await loadModule();
     const live = Date.now() + 60_000;
+    // 100 signers x 100 entries each: under the per-signer limit.
     for (let i = 0; i < 10_000; i++) {
-      expect(recordRequest(`k${i}`, live)).toBeNull();
+      expect(recordRequest(`s${i % 100}`, `k${i}`, live)).toBeNull();
     }
-    expect(recordRequest("new", live)).toBe(
+    expect(recordRequest("s-new", "new", live)).toBe(
       "Replay cache is full; retry shortly",
     );
     // Existing live entries are never evicted.
-    expect(recordRequest("k0", live)).toBe("Replay detected");
+    expect(recordRequest("s0", "k0", live)).toBe("Replay detected");
   });
 
   it("prunes expired entries before refusing", async () => {
     const { recordRequest } = await loadModule();
     for (let i = 0; i < 10_000; i++) {
-      recordRequest(`k${i}`, Date.now() - 1);
+      recordRequest(`s${i % 100}`, `k${i}`, Date.now() - 1);
     }
-    expect(recordRequest("new", Date.now() + 60_000)).toBeNull();
+    expect(recordRequest("s0", "new", Date.now() + 60_000)).toBeNull();
+  });
+
+  it("limits one signer to 1,000 live entries without affecting others", async () => {
+    const { recordRequest } = await loadModule();
+    const live = Date.now() + 60_000;
+    for (let i = 0; i < 1_000; i++) {
+      expect(recordRequest("a", `a${i}`, live)).toBeNull();
+    }
+    expect(recordRequest("a", "a-new", live)).toBe(
+      "Replay cache signer limit reached; retry shortly",
+    );
+    expect(recordRequest("a", "a0", live)).toBe("Replay detected");
+    expect(recordRequest("b", "b0", live)).toBeNull();
+  });
+
+  it("accepts the signer again once its entries expire", async () => {
+    const { recordRequest } = await loadModule();
+    for (let i = 0; i < 1_000; i++) {
+      recordRequest("a", `a${i}`, Date.now() - 1);
+    }
+    expect(recordRequest("a", "a-new", Date.now() + 60_000)).toBeNull();
+    expect(recordRequest("a", "a-next", Date.now() + 60_000)).toBeNull();
+  });
+
+  it("counts the recovered signer's verified requests against its limit", async () => {
+    const { handleVerifyRequest, recordRequest } = await loadModule();
+    const live = Date.now() + 60_000;
+    for (let i = 0; i < 1_000; i++) {
+      recordRequest(wallet.address, `fill${i}`, live);
+    }
+    const limited = parse(await handleVerifyRequest(signedArgs(), baseConfig));
+    expect(limited).toMatchObject({
+      valid: false,
+      agent_address: wallet.address,
+      reason: "Replay cache signer limit reached; retry shortly",
+    });
+
+    // Another agent is still accepted.
+    const other = ethers.Wallet.createRandom();
+    const timestamp = String(Date.now());
+    const message = computeSigningMessage(
+      timestamp,
+      "GET",
+      "/v1/data",
+      undefined,
+    );
+    const payload = parse(
+      await handleVerifyRequest(
+        {
+          agent_address: other.address,
+          agent_signature: other.signMessageSync(ethers.getBytes(message)),
+          agent_timestamp: timestamp,
+          method: "GET",
+          path: "/v1/data",
+        },
+        baseConfig,
+      ),
+    );
+    expect(payload).toMatchObject({
+      valid: true,
+      agent_address: other.address,
+    });
   });
 });
 
