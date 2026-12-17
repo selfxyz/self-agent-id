@@ -477,16 +477,22 @@ const index: number = getRegistrationConfigIndex({
 
 ### computeRegistrationChallengeHash
 
-Compute the registration challenge hash: `keccak256(abi.encodePacked("self-agent-id:register:", humanIdentifier, chainId, registryAddress, nonce))`.
+Compute the registration challenge hash: `keccak256(abi.encodePacked("self-agent-id:register:v2:", humanIdentifier, chainId, registryAddress, nonce, guardianAddress, uint8(configIndex), uint8(action)))`. `configIndex`, `guardianAddress` and `action` must match the userData you build (`getRegistrationConfigIndex(disclosures)`; guardian omitted means the zero address; `action` is `"K"` for advanced/linked and `"W"` for wallet-free userData).
 
 ```typescript
-import { computeRegistrationChallengeHash } from "@selfxyz/agent-sdk";
+import {
+  computeRegistrationChallengeHash,
+  getRegistrationConfigIndex,
+} from "@selfxyz/agent-sdk";
 
 const hash: string = computeRegistrationChallengeHash({
   humanIdentifier: "0x...", // human wallet (or the agent address for wallet-free)
   chainId: 11142220,
   registryAddress: "0x043DaCac8b0771DD5b444bCC88f2f8BBDBEdd379",
   nonce: 0,
+  configIndex: getRegistrationConfigIndex(disclosures),
+  action: "W", // "K" for buildAdvancedRegisterUserData*, "W" for buildWalletFreeRegisterUserData*
+  guardianAddress: undefined, // wallet-free guardian, if any
 });
 // Returns: "0x..." (bytes32 hex string)
 ```
@@ -498,13 +504,18 @@ const hash: string = computeRegistrationChallengeHash({
 Sign a registration challenge (EIP-191 over the challenge hash) with an agent's private key.
 
 ```typescript
-import { signRegistrationChallenge } from "@selfxyz/agent-sdk";
+import {
+  signRegistrationChallenge,
+  getRegistrationConfigIndex,
+} from "@selfxyz/agent-sdk";
 
 const signed = await signRegistrationChallenge(agentPrivateKey, {
   humanIdentifier,
   chainId,
   registryAddress,
   nonce: 0,
+  configIndex: getRegistrationConfigIndex(disclosures),
+  action: "K",
 });
 // Returns: { messageHash, signature, r, s, v, agentAddress }
 ```

@@ -211,7 +211,7 @@ const spec = {
         operationId: "getEd25519Challenge",
         summary: "Get Ed25519 challenge hash for signing",
         description:
-          "Step 1 of the two-step Ed25519 registration flow. Send the agent's Ed25519 public key plus the target network; the server fetches the on-chain nonce and returns the challenge hash that the agent must sign before calling POST /api/agent/register.",
+          "Step 1 of the two-step Ed25519 registration flow. Send the agent's Ed25519 public key plus the target network; the server fetches the on-chain nonce and returns the challenge hash that the agent must sign before calling POST /api/agent/register. The challenge covers the guardian and the verification config index, so send the same humanAddress, mode and disclosures as the register call.",
         requestBody: {
           required: true,
           content: {
@@ -237,6 +237,17 @@ const spec = {
                       "Ethereum address of the human owner. Required for ed25519-linked mode; omit for wallet-free ed25519.",
                     pattern: "^0x[0-9a-fA-F]{40}$",
                   },
+                  mode: {
+                    type: "string",
+                    enum: ["ed25519", "ed25519-linked"],
+                    description:
+                      "Selects the guardian the challenge commits to (ed25519-linked: humanAddress; ed25519: none). Defaults to ed25519-linked when humanAddress is sent, else ed25519.",
+                  },
+                  disclosures: {
+                    type: "object",
+                    description:
+                      "Same disclosures as the register call; minimumAge and ofac select the config index the challenge commits to.",
+                  },
                 },
               },
             },
@@ -245,7 +256,7 @@ const spec = {
         responses: {
           "200": {
             description:
-              "Returns challengeHash (bytes32 hex) and nonce (decimal string) for the agent to sign with their Ed25519 private key.",
+              "Returns challengeHash (bytes32 hex), nonce (decimal string) and configIndex for the agent to sign with their Ed25519 private key.",
           },
           "400": { description: "Validation error." },
           "429": { description: "Rate limited (see Retry-After)." },

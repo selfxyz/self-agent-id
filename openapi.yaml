@@ -1115,7 +1115,12 @@ paths:
         `challengeHash` with the agent's Ed25519 key and send the hex
         signature as `ed25519Signature` to POST /api/agent/register with the
         same `humanAddress` (omit it for `ed25519`; pass the guardian wallet
-        for `ed25519-linked`). Rate limit: 10/min per IP.
+        for `ed25519-linked`), `mode` and `disclosures`. The challenge is
+        keccak256(abi.encodePacked("self-agent-id:register-ed25519:v2:",
+        humanAddress, chainId, registry, nonce, guardian, uint8(configIndex),
+        uint8("E"))) and covers the guardian (zero for `ed25519`) and the config index, so
+        a register call with a different mode or disclosures fails signature
+        verification. Rate limit: 10/min per IP.
       requestBody:
         required: true
         content:
@@ -1133,6 +1138,20 @@ paths:
                   allOf:
                     - $ref: "#/components/schemas/Address"
                   description: Defaults to the address derived from the pubkey
+                mode:
+                  type: string
+                  enum: [ed25519, ed25519-linked]
+                  description: >
+                    Selects the guardian the challenge commits to
+                    (`ed25519-linked`: humanAddress; `ed25519`: none).
+                    Defaults to `ed25519-linked` when humanAddress is sent,
+                    else `ed25519`.
+                disclosures:
+                  allOf:
+                    - $ref: "#/components/schemas/Disclosures"
+                  description: >
+                    Same disclosures as the later register call; minimumAge
+                    and ofac select the config index the challenge commits to.
       responses:
         "200":
           description: Challenge
@@ -1147,6 +1166,11 @@ paths:
                   nonce:
                     type: string
                     description: Registry ed25519Nonce for this key (decimal)
+                  configIndex:
+                    type: integer
+                    minimum: 0
+                    maximum: 5
+                    description: Verification config index the challenge commits to
         "400":
           $ref: "#/components/responses/BadRequest"
         "413":

@@ -79,7 +79,7 @@ Position [170-171]: ECDSA signature v-value (2 hex ASCII characters)
 
 **Total length:** 172 characters
 
-The signature covers `keccak256("self-agent-id:register:" + humanAddress + chainId + registryAddress + nonce)`. The registry recovers the signer address and verifies it matches the agent address at positions [2-41]; otherwise the proof reverts with `InvalidAgentSignature()`.
+The signature covers `keccak256(abi.encodePacked("self-agent-id:register:v2:", humanAddress, chainId, registryAddress, nonce, guardian, uint8(configIndex), uint8(action)))`, where `guardian` is the zero address for `K` and the guardian field for `W`, `configIndex` is the 0-5 index of the config byte at position [1] (ASCII `'0'`-`'5'` and raw `0x00`-`0x05` are the same index), and `action` is the action byte at position [0] (`'K'` = 0x4B or `'W'` = 0x57), so a signature made for one mode does not verify for the other. The registry recovers the signer address and verifies it matches the agent address at positions [2-41]; otherwise the proof reverts with `InvalidAgentSignature()`.
 
 ### NFT Ownership
 
@@ -163,7 +163,7 @@ For agents that already have an Ed25519 key (OpenClaw, Eliza/Solana, SSH-style k
 
 ### Flow
 
-1. `POST /api/agent/register/ed25519-challenge` with `{ "pubkey": "<64 hex>", "network": "testnet", "humanAddress": "0x..." }` (`humanAddress` only for `ed25519-linked`) → `{ challengeHash, nonce }`.
+1. `POST /api/agent/register/ed25519-challenge` with `{ "pubkey": "<64 hex>", "network": "testnet", "humanAddress": "0x...", "disclosures": { ... } }` (`humanAddress` only for `ed25519-linked`) → `{ challengeHash, nonce, configIndex }`. The challenge is `keccak256(abi.encodePacked("self-agent-id:register-ed25519:v2:", humanAddress, chainId, registryAddress, nonce, guardian, uint8(configIndex), uint8('E')))`, so the guardian and disclosures must match step 3.
 2. The agent signs the raw 32 bytes of `challengeHash` with its Ed25519 key.
 3. `POST /api/agent/register` with `mode`, `network`, `ed25519Pubkey` (64 hex) and `ed25519Signature` (128 hex), plus `humanAddress` for `ed25519-linked`.
 

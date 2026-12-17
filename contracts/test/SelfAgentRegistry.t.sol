@@ -805,21 +805,35 @@ contract SelfAgentRegistryTest is Test {
     // Advanced Mode — Helpers
     // ====================================================
 
+    /// @dev Signs the challenge for a 'K' registration with config index 0 (no guardian)
     function _signRegistration(
         uint256 privKey,
         address humanAddr
     ) internal view returns (uint8 v, bytes32 r, bytes32 s) {
-        address agentAddr = vm.addr(privKey);
-        uint256 nonce = registry.agentNonces(agentAddr);
+        return _signRegistration("K", privKey, humanAddr, address(0), 0);
+    }
+
+    /// @dev Signs the v2 registration challenge, which covers the guardian, normalised config index and the
+    ///      userData action byte ('K' or 'W')
+    function _signRegistration(
+        bytes1 action,
+        uint256 privKey,
+        address humanAddr,
+        address guardian,
+        uint8 configIndex
+    ) internal view returns (uint8 v, bytes32 r, bytes32 s) {
+        // Few locals: the 8-field preimage plus 5 params is close to the legacy stack limit
         bytes32 messageHash = keccak256(abi.encodePacked(
-            "self-agent-id:register:",
+            "self-agent-id:register:v2:",
             humanAddr,
             block.chainid,
             address(registry),
-            nonce
+            registry.agentNonces(vm.addr(privKey)),
+            guardian,
+            configIndex,
+            uint8(action)
         ));
-        bytes32 ethSignedHash = MessageHashUtils.toEthSignedMessageHash(messageHash);
-        (v, r, s) = vm.sign(privKey, ethSignedHash);
+        (v, r, s) = vm.sign(privKey, MessageHashUtils.toEthSignedMessageHash(messageHash));
     }
 
     function _buildAdvancedUserData(
@@ -1072,7 +1086,7 @@ contract SelfAgentRegistryTest is Test {
         address guardian
     ) internal {
         address agentAddr = vm.addr(agentPrivKey);
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(agentPrivKey, humanAddr);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", agentPrivKey, humanAddr, guardian, 0);
         bytes memory encodedOutput = _buildEncodedOutput(humanAddr, nullifier);
         bytes memory userData = _buildWalletFreeUserData(agentAddr, guardian, v, r, s);
         vm.prank(hubMock);
@@ -1110,7 +1124,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_WalletFreeRegister_EmitsGuardianEvent() public {
         address agentAddr = vm.addr(advAgentPrivKey1);
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(advAgentPrivKey1, human1);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 0);
         bytes memory encodedOutput = _buildEncodedOutput(human1, nullifier1);
         bytes memory userData = _buildWalletFreeUserData(agentAddr, human1, v, r, s);
 
@@ -1122,7 +1136,7 @@ contract SelfAgentRegistryTest is Test {
     }
 
     function test_WalletFreeRegister_StringEncoding() public {
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(advAgentPrivKey1, human1);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 0);
 
         bytes memory addrHex = bytes(_toHexString(advAgentAddr1));
         bytes memory guardianHex = bytes(_toHexString(human1));
@@ -1154,7 +1168,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_RevertWhen_WalletFreeWrongSignature() public {
         // Agent 2 signs, but we claim it's agent 1
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(advAgentPrivKey2, human1);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey2, human1, human1, 0);
         bytes memory encodedOutput = _buildEncodedOutput(human1, nullifier1);
         bytes memory userData = _buildWalletFreeUserData(advAgentAddr1, human1, v, r, s);
 
@@ -1548,7 +1562,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_MultiConfig_AdvancedWithConfig1() public {
         // "K1" + addr + sig
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(advAgentPrivKey1, human1);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("K", advAgentPrivKey1, human1, address(0), 1);
 
         bytes memory addrHex = bytes(_toHexString(advAgentAddr1));
         bytes memory rHex = bytes(_toHexString32(r));
@@ -1567,7 +1581,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_MultiConfig_WalletFreeWithConfig3() public {
         // "W3" + agent + guardian + sig
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(advAgentPrivKey1, human1);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 3);
 
         bytes memory addrHex = bytes(_toHexString(advAgentAddr1));
         bytes memory guardianHex = bytes(_toHexString(human1));
@@ -1853,11 +1867,14 @@ contract SelfAgentRegistryTest is Test {
         // Sign with a different chainId by manually constructing the wrong hash
         uint256 nonce = registry.agentNonces(advAgentAddr1);
         bytes32 wrongHash = keccak256(abi.encodePacked(
-            "self-agent-id:register:",
+            "self-agent-id:register:v2:",
             human1,
             uint256(999), // wrong chain ID
             address(registry),
-            nonce
+            nonce,
+            address(0),
+            uint8(0),
+            uint8(0x4B) // 'K'
         ));
         bytes32 ethSigned = MessageHashUtils.toEthSignedMessageHash(wrongHash);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(advAgentPrivKey1, ethSigned);
@@ -1868,6 +1885,158 @@ contract SelfAgentRegistryTest is Test {
         vm.prank(hubMock);
         vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
         registry.onVerificationSuccess(encodedOutput, userData);
+    }
+
+    // ====================================================
+    // Registration challenge covers guardian and config index
+    // ====================================================
+
+    /// @dev 'K' userData with an explicit config byte (ASCII '0'-'5' or raw 0x00-0x05)
+    function _buildAdvancedUserData(
+        bytes1 configByte,
+        address agentAddr,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            "K", configByte, _toHexString(agentAddr), _toHexString32(r), _toHexString32(s), _toHexString8(v)
+        );
+    }
+
+    /// @dev 'W' userData with an explicit config byte (ASCII '0'-'5' or raw 0x00-0x05)
+    function _buildWalletFreeUserData(
+        bytes1 configByte,
+        address agentAddr,
+        address guardian,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal pure returns (bytes memory) {
+        return abi.encodePacked(
+            abi.encodePacked("W", configByte, _toHexString(agentAddr), _toHexString(guardian)),
+            abi.encodePacked(_toHexString32(r), _toHexString32(s), _toHexString8(v))
+        );
+    }
+
+    function _submit(bytes memory userData) internal {
+        bytes memory encodedOutput = _buildEncodedOutput(human1, nullifier1);
+        vm.prank(hubMock);
+        registry.onVerificationSuccess(encodedOutput, userData);
+    }
+
+    function _submitExpectingInvalidSignature(bytes memory userData) internal {
+        bytes memory encodedOutput = _buildEncodedOutput(human1, nullifier1);
+        vm.prank(hubMock);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.onVerificationSuccess(encodedOutput, userData);
+    }
+
+    function test_RegistrationChallengeHashMatchesSdkVector() public pure {
+        // Same inputs and expected value as typescript-sdk/src/test/registration.test.ts
+        bytes32 expected = 0xefdab4658b0f17d66215725288ab23faf125753eb48a3e934f6a8edfce2d9393;
+        bytes32 computed = keccak256(
+            abi.encodePacked(
+                "self-agent-id:register:v2:",
+                address(0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266),
+                uint256(11_142_220),
+                address(0x043DaCac8b0771DD5b444bCC88f2f8BBDBEdd379),
+                uint256(7),
+                address(0x2222222222222222222222222222222222222222),
+                uint8(4),
+                uint8(0x57) // 'W'
+            )
+        );
+        assertEq(computed, expected);
+    }
+
+    function test_RevertWhen_AdvancedConfigChangedAfterSigning() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("K", advAgentPrivKey1, human1, address(0), 0);
+        _submitExpectingInvalidSignature(_buildAdvancedUserData("1", advAgentAddr1, v, r, s));
+    }
+
+    function test_RevertWhen_AdvancedChallengeIncludesGuardian() public {
+        // 'K' carries no guardian, so the challenge must commit to address(0)
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("K", advAgentPrivKey1, human1, human2, 0);
+        _submitExpectingInvalidSignature(_buildAdvancedUserData("0", advAgentAddr1, v, r, s));
+    }
+
+    function test_RevertWhen_AdvancedSignatureSubmittedAsWalletFree() public {
+        // Signed for 'K' (guardian slot address(0)); submitted as 'W' with no guardian
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("K", advAgentPrivKey1, human1, address(0), 0);
+        _submitExpectingInvalidSignature(_buildWalletFreeUserData("0", advAgentAddr1, address(0), v, r, s));
+    }
+
+    function test_RevertWhen_WalletFreeSignatureSubmittedAsAdvanced() public {
+        // Signed for 'W' with no guardian; submitted as 'K'
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, address(0), 0);
+        _submitExpectingInvalidSignature(_buildAdvancedUserData("0", advAgentAddr1, v, r, s));
+    }
+
+    function test_WalletFreeRegister_NoGuardianSignedForWalletFreeVerifies() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, address(0), 0);
+        _submit(_buildWalletFreeUserData("0", advAgentAddr1, address(0), v, r, s));
+        assertEq(registry.ownerOf(registry.getAgentId(advAgentKey1)), advAgentAddr1);
+    }
+
+    function test_AdvancedRegister_AsciiConfigByteVerifies() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("K", advAgentPrivKey1, human1, address(0), 4);
+        _submit(_buildAdvancedUserData("4", advAgentAddr1, v, r, s));
+        assertTrue(registry.isVerifiedAgent(advAgentKey1));
+        assertEq(registry.agentConfigId(registry.getAgentId(advAgentKey1)), registry.configIds(4));
+    }
+
+    function test_AdvancedRegister_RawConfigByteVerifies() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("K", advAgentPrivKey1, human1, address(0), 4);
+        _submit(_buildAdvancedUserData(bytes1(0x04), advAgentAddr1, v, r, s));
+        assertTrue(registry.isVerifiedAgent(advAgentKey1));
+        assertEq(registry.agentConfigId(registry.getAgentId(advAgentKey1)), registry.configIds(4));
+    }
+
+    function test_RevertWhen_WalletFreeGuardianChangedAfterSigning() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 0);
+        _submitExpectingInvalidSignature(_buildWalletFreeUserData("0", advAgentAddr1, human2, v, r, s));
+    }
+
+    function test_RevertWhen_WalletFreeGuardianAddedAfterSigning() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, address(0), 0);
+        _submitExpectingInvalidSignature(_buildWalletFreeUserData("0", advAgentAddr1, human2, v, r, s));
+    }
+
+    function test_RevertWhen_WalletFreeGuardianRemovedAfterSigning() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 0);
+        _submitExpectingInvalidSignature(_buildWalletFreeUserData("0", advAgentAddr1, address(0), v, r, s));
+    }
+
+    function test_RevertWhen_WalletFreeConfigChangedAfterSigning() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 0);
+        _submitExpectingInvalidSignature(_buildWalletFreeUserData("5", advAgentAddr1, human1, v, r, s));
+    }
+
+    function test_WalletFreeRegister_AsciiConfigByteVerifies() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 3);
+        _submit(_buildWalletFreeUserData("3", advAgentAddr1, human1, v, r, s));
+        assertEq(registry.agentGuardian(registry.getAgentId(advAgentKey1)), human1);
+    }
+
+    function test_WalletFreeRegister_RawConfigByteVerifies() public {
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 3);
+        _submit(_buildWalletFreeUserData(bytes1(0x03), advAgentAddr1, human1, v, r, s));
+        uint256 agentId = registry.getAgentId(advAgentKey1);
+        assertEq(registry.ownerOf(agentId), advAgentAddr1);
+        assertEq(registry.agentGuardian(agentId), human1);
+        assertEq(registry.agentConfigId(agentId), registry.configIds(3));
+    }
+
+    function test_RevertWhen_AdvancedChallengeUsesUnversionedFormat() public {
+        bytes32 unversioned = keccak256(
+            abi.encodePacked(
+                "self-agent-id:register:", human1, block.chainid, address(registry), registry.agentNonces(advAgentAddr1)
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(advAgentPrivKey1, MessageHashUtils.toEthSignedMessageHash(unversioned));
+        _submitExpectingInvalidSignature(_buildAdvancedUserData("0", advAgentAddr1, v, r, s));
     }
 
     // ====================================================
@@ -1960,7 +2129,7 @@ contract SelfAgentRegistryTest is Test {
 
     function test_registeredEventEmittedOnWalletFreeRegister() public {
         address agentAddr = vm.addr(advAgentPrivKey1);
-        (uint8 v, bytes32 r, bytes32 s) = _signRegistration(advAgentPrivKey1, human1);
+        (uint8 v, bytes32 r, bytes32 s) = _signRegistration("W", advAgentPrivKey1, human1, human1, 0);
         bytes memory encodedOutput = _buildEncodedOutput(human1, nullifier1);
         bytes memory userData = _buildWalletFreeUserData(agentAddr, human1, v, r, s);
 
