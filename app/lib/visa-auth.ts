@@ -21,8 +21,11 @@ import {
 } from "@/lib/agent-api-helpers";
 import { validateAgentId } from "@/lib/agent-api-helpers";
 import type { TypedRegistryContract } from "@/lib/contract-types";
-import { checkRateLimit } from "@/lib/rate-limit";
-import { setIfAbsentWithTtl } from "@/lib/security-store";
+import { checkRateLimit, STORE_UNAVAILABLE_RETRY_MS } from "@/lib/rate-limit";
+import {
+  SecurityStoreUnavailableError,
+  setIfAbsentWithTtl,
+} from "@/lib/security-store";
 
 /** Display names of visa tiers (0 = no visa). */
 export const TIER_NAMES: Record<number, string> = {
@@ -113,6 +116,20 @@ export function parseChainId(raw: unknown): string | null {
 }
 
 /**
+ * Build the 503 sent when the replay store cannot be reached.
+ *
+ * @returns 503 `{ error }` with a Retry-After header.
+ */
+function replayStoreUnavailableResponse(): NextResponse {
+  const res = errorResponse("Temporarily unavailable. Try again shortly.", 503);
+  res.headers.set(
+    "Retry-After",
+    String(Math.ceil(STORE_UNAVAILABLE_RETRY_MS / 1000)),
+  );
+  return res;
+}
+
+/**
  * Recover the signer of a visa request and consume it against replay.
  *
  * Checks `signature` / `timestamp` from the body against the canonical
@@ -124,7 +141,9 @@ export function parseChainId(raw: unknown): string | null {
  *   `timestamp` (unix ms).
  * @returns `{ ok: true, signer }`, or `{ ok: false, response }` with 401 for a
  *   malformed signature/timestamp, a timestamp more than 5 minutes off, an
- *   unrecoverable signature, or a replay.
+ *   unrecoverable signature, or a replay; 503 + Retry-After when the shared
+ *   replay store is unavailable (the signature is not consumed, but clients
+ *   re-sign after any error as usual).
  */
 export async function recoverVisaSigner(
   fields: Omit<VisaRequestFields, "timestamp">,
@@ -155,10 +174,18 @@ export async function recoverVisaSigner(
 
   // Keyed on signer + message (not the signature bytes) so a malleated
   // signature over the same message is still a replay.
-  const fresh = await setIfAbsentWithTtl(
-    `visa-sig:${signer}:${ethers.id(message)}`,
-    2 * VISA_SIGNATURE_MAX_AGE_MS,
-  );
+  let fresh: boolean;
+  try {
+    fresh = await setIfAbsentWithTtl(
+      `visa-sig:${signer}:${ethers.id(message)}`,
+      2 * VISA_SIGNATURE_MAX_AGE_MS,
+    );
+  } catch (err) {
+    if (!(err instanceof SecurityStoreUnavailableError)) throw err;
+    // Fail closed: without the shared replay store the signature cannot be
+    // checked for reuse, so nothing is relayed.
+    return { ok: false, response: replayStoreUnavailableResponse() };
+  }
   if (!fresh) return fail("Signature already used");
   return { ok: true, signer };
 }

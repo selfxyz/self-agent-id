@@ -20,7 +20,7 @@ Routes and schemas: [openapi.yaml](../openapi.yaml) · [REST API docs](https://d
 
 ## Limits (per IP)
 
-10/min session starts · 120/min polls, reads, MCP · 60/min QR, A2A, visa batch · 20/min wallet/nullifier scans · 20/h visa writes. Shared across instances only when Upstash Redis is set. Set `RATE_LIMIT_MULTIPLIER` (e.g. `5`) to scale them for an event; visa write caps stay fixed.
+10/min session starts · 120/min polls, reads, MCP · 60/min QR, A2A, visa batch · 20/min wallet/nullifier scans · 20/h visa writes. Shared across instances only when Upstash Redis is set; if Upstash is set but unreachable, limited requests get 429 and visa writes 429/503 (with `Retry-After`) instead of falling back to per-instance memory. Set `RATE_LIMIT_MULTIPLIER` (e.g. `5`) to scale them for an event; visa write caps stay fixed.
 
 ## Environment
 
@@ -33,7 +33,7 @@ Source of truth: [`.env.example`](.env.example).
 | `NEXT_PUBLIC_DEFAULT_NETWORK`                              | `celo-mainnet` (default) or `celo-sepolia`                            |
 | `NEXT_PUBLIC_SELF_APP_NAME`, `NEXT_PUBLIC_SELF_SCOPE_SEED` | Must match the registry (`Self Agent ID` / `self-agent-id`)           |
 | `RPC_CELO`, `RPC_CELO_SEPOLIA`                             | Server-only RPC URLs (keyed is fine; never published). Default: Forno |
-| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`       | Shared rate-limit and replay store. Set in production                 |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`       | Shared rate-limit and replay store. Set in production; fails closed   |
 | `RELAYER_PRIVATE_KEY`                                      | Visa relayer. Unset → visa writes 503                                 |
 | `MCP_PRIVILEGED_API_KEYS` / `MCP_PRIVILEGED_API_KEY`       | Bearer key(s) for privileged MCP tools                                |
 | `SELF_AGENT_PRIVATE_KEY`, `SELF_AGENT_NETWORK`             | Agent for privileged MCP tools. Leave unset on shared deployments     |
