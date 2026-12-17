@@ -296,7 +296,7 @@ The verifier executes checks in this order:
 5. **On-chain proof** — `registry.isVerifiedAgent(agentKey)` (proof present) and `isProofFresh(agentId)` (not expired).
 6. **Provider check** — `getProofProvider(agentId)` must match Self Protocol (default on).
 7. **Sybil check** — `getAgentCountForHuman(nullifier) <= maxAgentsPerHuman` (default 1).
-8. **Credential checks** — If `.requireAge(n)`, `.requireOFAC()` or `.requireNationality(...)` is set, read `getAgentCredentials(agentId)` and verify.
+8. **Credential checks** — If `.requireAge(n)`, `.requireOFAC()` or `.requireNationality(...)` is set, read `getAgentCredentials(agentId)` and verify. If the credentials cannot be read, verification fails closed with `"Agent credentials unavailable"`.
 9. **Rate limiting** — If configured, check per-agent request rate.
 
 Each check short-circuits on failure, returning `{ valid: false, error: "..." }`.

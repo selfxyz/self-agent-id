@@ -80,5 +80,6 @@ npx -p @selfxyz/agent-sdk self-agent register export --session .self/session.jso
 | `Agent not verified on-chain` on POSTs | Body bytes changed: verify `req.rawBody`, not re-serialized JSON                                  |
 | `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge` |
 | `Timestamp expired or invalid`         | Clock skew over 5 min                                                                             |
+| `Agent credentials unavailable`        | A credential requirement is set and the credentials read failed (RPC error): retry                |
 
 Env: `SELF_AGENT_API_BASE` (default `https://agent-api.self.xyz`). License: [BUSL-1.1](../LICENSE).

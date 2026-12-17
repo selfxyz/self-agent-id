@@ -522,6 +522,141 @@ describe("SelfAgentVerifier", () => {
     });
   });
 
+  // ── Credential read failures ──────────────────────────────────────
+
+  describe("credentials unavailable", () => {
+    const POLICIES: Array<[string, Record<string, unknown>]> = [
+      ["minimum age", { minimumAge: 18 }],
+      ["OFAC", { requireOFACPassed: true }],
+      ["allowed nationalities", { allowedNationalities: ["US"] }],
+    ];
+    const FAILING_READS: Array<[string, () => Promise<unknown>]> = [
+      [
+        "throws",
+        async () => {
+          throw new Error("network timeout");
+        },
+      ],
+      ["returns null", async () => null],
+      ["returns undefined", async () => undefined],
+    ];
+
+    for (const [policyName, policy] of POLICIES) {
+      for (const [readName, read] of FAILING_READS) {
+        it(`fails closed with ${policyName} policy when the credentials read ${readName}`, async () => {
+          const verifier = createVerifierWithMock(policy, {
+            getAgentCredentials: read,
+          });
+
+          const result = await signAndVerify(verifier);
+
+          assert.equal(result.valid, false);
+          assert.equal(result.error, "Agent credentials unavailable");
+          assert.equal(result.credentials, undefined);
+          assert.equal(result.agentAddress, TEST_ADDRESS);
+        });
+      }
+    }
+
+    it("enforces a credential policy without an explicit includeCredentials", async () => {
+      const verifier = createVerifierWithMock(
+        { minimumAge: 18 },
+        {
+          getAgentCredentials: async () => ({
+            issuingState: "US",
+            name: ["Test"],
+            idNumber: "",
+            nationality: "US",
+            dateOfBirth: "2010-01-01",
+            gender: "M",
+            expiryDate: "2030-01-01",
+            olderThan: 16n,
+            ofac: [true, false, false],
+          }),
+        },
+      );
+
+      const result = await signAndVerify(verifier);
+
+      assert.equal(result.valid, false);
+      assert.match(result.error!, /minimum age/);
+    });
+
+    it("does not require credentials when no credential policy is configured", async () => {
+      for (const [, read] of FAILING_READS) {
+        const verifier = createVerifierWithMock(
+          { includeCredentials: true },
+          { getAgentCredentials: read },
+        );
+
+        const result = await signAndVerify(verifier);
+
+        assert.equal(result.valid, true);
+        assert.equal(result.credentials, undefined);
+      }
+    });
+
+    it("treats a minimum age of 0 as no credential policy", async () => {
+      const verifier = createVerifierWithMock(
+        { minimumAge: 0 },
+        {
+          getAgentCredentials: async () => {
+            throw new Error("network timeout");
+          },
+        },
+      );
+
+      const result = await signAndVerify(verifier);
+
+      assert.equal(result.valid, true);
+    });
+
+    it("rejects a cached status when the credentials read fails, and recovers after", async () => {
+      let statusReads = 0;
+      let credentialsAvailable = true;
+      const verifier = createVerifierWithMock(
+        {
+          minimumAge: 18,
+          enableReplayProtection: false,
+          cacheTtlMs: 60_000,
+        },
+        {
+          isVerifiedAgent: async () => {
+            statusReads++;
+            return true;
+          },
+          getAgentCredentials: async () => {
+            if (!credentialsAvailable) throw new Error("network timeout");
+            return {
+              issuingState: "US",
+              name: ["Test"],
+              idNumber: "",
+              nationality: "US",
+              dateOfBirth: "1990-01-01",
+              gender: "M",
+              expiryDate: "2030-01-01",
+              olderThan: 30n,
+              ofac: [true, false, false],
+            };
+          },
+        },
+      );
+
+      const first = await signAndVerify(verifier);
+      assert.equal(first.valid, true);
+
+      credentialsAvailable = false;
+      const second = await signAndVerify(verifier);
+      assert.equal(statusReads, 1, "second call should use the status cache");
+      assert.equal(second.valid, false);
+      assert.equal(second.error, "Agent credentials unavailable");
+
+      credentialsAvailable = true;
+      const third = await signAndVerify(verifier);
+      assert.equal(third.valid, true, "a failed read is not cached");
+    });
+  });
+
   // ── 19–20. Cache behavior ─────────────────────────────────────────
 
   describe("on-chain status cache", () => {

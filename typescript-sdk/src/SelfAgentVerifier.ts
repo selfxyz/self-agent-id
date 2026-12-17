@@ -68,11 +68,23 @@ export interface VerifierConfig {
   enableReplayProtection?: boolean;
   /** Max replay cache entries before pruning (default: 10k) */
   replayCacheMaxEntries?: number;
-  /** Minimum age for agent's human (credential check, default: disabled). Requires `includeCredentials`. */
+  /**
+   * Minimum age for agent's human (credential check, default: disabled).
+   * A value above 0 enables credential fetching; verification fails closed
+   * when the credentials cannot be read.
+   */
   minimumAge?: number;
-  /** Require OFAC screening passed (credential check, default: false). Requires `includeCredentials`. */
+  /**
+   * Require OFAC screening passed (credential check, default: false).
+   * Enables credential fetching; verification fails closed when the
+   * credentials cannot be read.
+   */
   requireOFACPassed?: boolean;
-  /** Require nationality in list (credential check, default: disabled). Requires `includeCredentials`. */
+  /**
+   * Require nationality in list (credential check, default: disabled).
+   * A non-empty list enables credential fetching; verification fails closed
+   * when the credentials cannot be read.
+   */
   allowedNationalities?: string[];
   /** In-memory per-agent rate limiting */
   rateLimitConfig?: RateLimitConfig;
@@ -486,6 +498,8 @@ export class SelfAgentVerifier {
   private minimumAge: number | undefined;
   private requireOFACPassed: boolean;
   private allowedNationalities: string[] | undefined;
+  /** True when any check above needs the agent's credentials. */
+  private hasCredentialPolicy: boolean;
   private rateLimiter: RateLimiter | null;
   private cache = new Map<string, CacheEntry>();
   private replayCache = new Map<string, ReplayEntry>();
@@ -508,13 +522,21 @@ export class SelfAgentVerifier {
     this.maxAgeMs = config.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
     this.cacheTtlMs = config.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.maxAgentsPerHuman = config.maxAgentsPerHuman ?? 1;
-    this.includeCredentials = config.includeCredentials ?? false;
     this.requireSelfProvider = config.requireSelfProvider ?? true;
     this.enableReplayProtection = config.enableReplayProtection ?? true;
     this.replayCacheMaxEntries = config.replayCacheMaxEntries ?? 10_000;
     this.minimumAge = config.minimumAge;
     this.requireOFACPassed = config.requireOFACPassed ?? false;
     this.allowedNationalities = config.allowedNationalities;
+    this.hasCredentialPolicy =
+      (this.minimumAge != null && this.minimumAge > 0) ||
+      this.requireOFACPassed ||
+      (this.allowedNationalities != null &&
+        this.allowedNationalities.length > 0);
+    // A credential policy always needs the credentials, even if
+    // includeCredentials was not set explicitly.
+    this.includeCredentials =
+      (config.includeCredentials ?? false) || this.hasCredentialPolicy;
     this.rateLimiter = config.rateLimitConfig
       ? new RateLimiter(config.rateLimitConfig)
       : null;
@@ -782,7 +804,23 @@ export class SelfAgentVerifier {
       credentials = await this.fetchCredentials(agentId);
     }
 
-    // 10. Credential requirements (skipped if credentials could not be read)
+    // 10. Credential requirements. Fail closed when a credential policy is
+    // configured but the credentials could not be read.
+    if (this.hasCredentialPolicy && !credentials) {
+      return {
+        valid: false,
+        agentAddress: signerAddress,
+        agentKey,
+        agentId,
+        agentCount,
+        nullifier,
+        proofExpiresAt,
+        daysUntilExpiry,
+        isExpiringSoon,
+        error: "Agent credentials unavailable",
+      };
+    }
+
     if (credentials) {
       if (
         this.minimumAge != null &&
@@ -996,15 +1034,21 @@ export class SelfAgentVerifier {
 
   /**
    * Fetch ZK-attested credentials for an agent, filling missing fields with empty values.
+   * Not cached, so a failed read is retried on the next verification.
    *
    * @param agentId - On-chain agent ID.
-   * @returns The credentials, or undefined if the call fails.
+   * @returns The credentials, or undefined if the call fails or returns nothing.
    */
   private async fetchCredentials(
     agentId: bigint,
   ): Promise<AgentCredentials | undefined> {
     try {
-      const raw = await this.registry.getAgentCredentials(agentId);
+      // Guard against a null/undefined decode as well as a thrown error.
+      const raw = (await this.registry.getAgentCredentials(agentId)) as
+        | Awaited<ReturnType<TypedRegistryContract["getAgentCredentials"]>>
+        | null
+        | undefined;
+      if (raw == null) return undefined;
       return {
         issuingState: raw.issuingState ?? "",
         name: raw.name ?? [],
