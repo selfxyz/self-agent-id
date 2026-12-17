@@ -37,6 +37,32 @@ describe("SelfAgentVerifier chainable builder", () => {
     assert.ok(v);
   });
 
+  it("cacheTtl() accepts 0 and positive values", () => {
+    const ttl = (v: SelfAgentVerifier) =>
+      (v as unknown as { cacheTtlMs: number }).cacheTtlMs;
+    const base = () => SelfAgentVerifier.create().network("testnet");
+    assert.equal(ttl(base().build()), 10_000);
+    assert.equal(ttl(base().cacheTtl(0).build()), 0);
+    assert.equal(ttl(base().cacheTtl(2_500).build()), 2_500);
+  });
+
+  it("cacheTtl() rejects negative, NaN and non-finite values", () => {
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => SelfAgentVerifier.create().cacheTtl(bad),
+        (err: unknown) =>
+          err instanceof RangeError && /cacheTtlMs must be/.test(err.message),
+      );
+    }
+  });
+
+  it("fromConfig() rejects an invalid cacheTtlMs", () => {
+    assert.throws(
+      () => SelfAgentVerifier.fromConfig({ cacheTtlMs: -5 }),
+      RangeError,
+    );
+  });
+
   it("requireSelfProvider() defaults to true and accepts false", () => {
     const flag = (v: SelfAgentVerifier) =>
       (v as unknown as { requireSelfProvider: boolean }).requireSelfProvider;

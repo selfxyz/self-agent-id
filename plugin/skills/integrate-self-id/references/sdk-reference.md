@@ -307,7 +307,7 @@ const verifier = SelfAgentVerifier.create()
 | `.includeCredentials()`            | Include credentials in the result    |
 | `.maxAge(ms)`                      | Max timestamp age (default 5 min)    |
 | `.maxClockSkew(ms)`                | Max future skew (default 30 s)       |
-| `.cacheTtl(ms)`                    | On-chain cache TTL (default 1 min)   |
+| `.cacheTtl(ms)`                    | On-chain cache TTL (default 10 s)    |
 | `.build()`                         | Construct the verifier               |
 
 ### Methods
