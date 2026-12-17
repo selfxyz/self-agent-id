@@ -57,6 +57,8 @@ The key appears in the transcript: treat it as secret.
 | `self_authenticated_fetch`   | yes  | Send a signed request (public hosts only, 10 KB cap)   |
 | `self_deregister_agent`      | yes  | Start revoking your agent (human confirms)             |
 
+`self_authenticated_fetch` checks every hop (including up to 3 redirects, re-signed per hop) against the egress policy below and connects only to the IP addresses that passed that check; TLS and `Host` still use the original hostname.
+
 Verify tools default to 1 agent per human: pass `max_agents_per_human: 0` for no limit. Resources: `self://networks`, `self://identity`. Prompt: `self_integrate_verification`.
 
 ## Config

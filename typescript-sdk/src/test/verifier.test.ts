@@ -15,7 +15,13 @@ import {
   verifyAgent,
 } from "../SelfAgentVerifier";
 import { SelfAgent } from "../SelfAgent";
-import { HEADERS, REAUTH_BASE_URL, REGISTRY_ABI } from "../constants";
+import {
+  DEFAULT_CACHE_TTL_MS,
+  HEADERS,
+  REAUTH_BASE_URL,
+  REGISTRY_ABI,
+} from "../constants";
+import { canonicalizeSigningUrl, computeSigningMessage } from "../signing";
 
 // ---------------------------------------------------------------------------
 // Test constants
@@ -126,6 +132,51 @@ async function signAndVerify(
   });
 }
 
+/** Verify params for a request signed by `key` (default TEST_KEY) at an explicit timestamp. */
+async function signedParamsAt(
+  timestampMs: number,
+  url = "/api/test",
+  key = TEST_KEY,
+): Promise<{
+  signature: string;
+  timestamp: string;
+  method: string;
+  url: string;
+  body: string;
+}> {
+  const timestamp = String(timestampMs);
+  const body = '{"data":true}';
+  const message = computeSigningMessage(
+    timestamp,
+    "POST",
+    canonicalizeSigningUrl(url),
+    body,
+  );
+  const signature = await new ethers.Wallet(key).signMessage(
+    ethers.getBytes(message),
+  );
+  return { signature, timestamp, method: "POST", url, body };
+}
+
+/**
+ * The three accepted encodings of one secp256k1 signature: 65 bytes with
+ * v = 27/28, 65 bytes with v = 0/1, and 64-byte EIP-2098 compact.
+ */
+function signatureEncodings(signature: string): string[] {
+  const sig = ethers.Signature.from(signature);
+  const yParityByte = sig.yParity === 0 ? "00" : "01";
+  return [
+    sig.serialized,
+    sig.r + sig.s.slice(2) + yParityByte,
+    sig.compactSerialized,
+  ];
+}
+
+/** Resolve after `ms` milliseconds. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -176,6 +227,43 @@ describe("SelfAgentVerifier", () => {
 
       assert.equal(result.valid, false);
       assert.equal(result.error, "Timestamp expired or invalid");
+    });
+
+    it("rejects a correctly signed timestamp beyond the 30 s future skew", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now() + 2 * 60 * 1000);
+
+      const result = await verifier.verify(params);
+
+      assert.equal(result.valid, false);
+      assert.equal(result.error, "Timestamp expired or invalid");
+    });
+
+    it("accepts a timestamp slightly ahead of the verifier's clock", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now() + 10_000);
+
+      const result = await verifier.verify(params);
+
+      assert.equal(result.valid, true, result.error);
+    });
+
+    it("applies a configured maxClockSkewMs", async () => {
+      const strict = createVerifierWithMock({ maxClockSkewMs: 1_000 });
+      const lenient = SelfAgentVerifier.create()
+        .registry(FAKE_REGISTRY)
+        .rpc(FAKE_RPC)
+        .maxClockSkew(60_000)
+        .build();
+      (lenient as any).registry = createMockRegistry();
+      const params = await signedParamsAt(Date.now() + 45_000);
+
+      const rejected = await strict.verify(params);
+      assert.equal(rejected.valid, false);
+      assert.equal(rejected.error, "Timestamp expired or invalid");
+
+      const accepted = await lenient.verify(params);
+      assert.equal(accepted.valid, true, accepted.error);
     });
   });
 
@@ -347,6 +435,511 @@ describe("SelfAgentVerifier", () => {
       });
       assert.equal(goodResult.valid, true);
       assert.equal(goodResult.error, undefined);
+    });
+
+    it("accepts one signature only once across its encodings", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now());
+      const encodings = signatureEncodings(params.signature);
+      assert.equal(new Set(encodings).size, 3);
+
+      const results = [];
+      for (const signature of encodings) {
+        results.push(await verifier.verify({ ...params, signature }));
+      }
+
+      assert.equal(results.filter((r) => r.valid).length, 1);
+      assert.equal(results[0].valid, true);
+      for (const r of results.slice(1)) {
+        assert.equal(r.error, "Replay detected");
+        assert.equal(r.agentAddress, TEST_ADDRESS);
+      }
+    });
+
+    it("rejects a concurrent duplicate while the first is in flight", async () => {
+      const verifier = createVerifierWithMock();
+      const params = await signedParamsAt(Date.now());
+      const [compact] = signatureEncodings(params.signature).slice(2);
+
+      const results = await Promise.all([
+        verifier.verify(params),
+        verifier.verify({ ...params, signature: compact }),
+      ]);
+
+      assert.equal(results.filter((r) => r.valid).length, 1);
+      assert.equal(
+        results.filter((r) => r.error === "Replay detected").length,
+        1,
+      );
+    });
+
+    it("accepts only one of many concurrent identical requests", async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            await gate;
+            return true;
+          },
+        },
+      );
+      const params = await signedParamsAt(Date.now());
+      const encodings = signatureEncodings(params.signature);
+
+      const pending = Promise.all(
+        [...encodings, ...encodings].map((signature) =>
+          verifier.verify({ ...params, signature }),
+        ),
+      );
+      await sleep(0);
+      assert.equal((verifier as any).pendingReplayKeys.size, 1);
+      release();
+      const results = await pending;
+
+      assert.equal(results.filter((r) => r.valid).length, 1);
+      assert.equal(
+        results.filter((r) => r.error === "Replay detected").length,
+        5,
+      );
+      assert.equal((verifier as any).replayCache.size, 1);
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+
+      const later = await verifier.verify(params);
+      assert.equal(later.error, "Replay detected");
+    });
+
+    it("lets a duplicate through after the in-flight request fails", async () => {
+      let verified = false;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            await gate;
+            return verified;
+          },
+        },
+      );
+      const params = await signedParamsAt(Date.now());
+
+      const first = verifier.verify(params);
+      const duplicate = await verifier.verify(params);
+      assert.equal(duplicate.error, "Replay detected");
+      release();
+      assert.equal((await first).error, "Agent not verified on-chain");
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+
+      verified = true;
+      const retry = await verifier.verify(params);
+      assert.equal(retry.valid, true, retry.error);
+    });
+
+    it("does not let in-flight unregistered keys use cache capacity", async () => {
+      const registeredKey = TEST_AGENT_KEY.toLowerCase();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0, replayCacheMaxEntries: 2 },
+        {
+          isVerifiedAgent: async (key: string) => {
+            if (key.toLowerCase() === registeredKey) return true;
+            await gate;
+            return false;
+          },
+        },
+      );
+      const now = Date.now();
+      const unregistered = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          signedParamsAt(
+            now,
+            "/api/test",
+            ethers.Wallet.createRandom().privateKey,
+          ),
+        ),
+      );
+
+      const inFlight = Promise.all(unregistered.map((p) => verifier.verify(p)));
+      await sleep(0);
+      assert.equal((verifier as any).pendingReplayKeys.size, 10);
+      assert.equal((verifier as any).replayCache.size, 0);
+
+      // A registered agent is accepted while the unregistered requests wait.
+      const during = await verifier.verify(
+        await signedParamsAt(now, "/api/during"),
+      );
+      assert.equal(during.valid, true, during.error);
+
+      release();
+      for (const r of await inFlight) {
+        assert.equal(r.valid, false);
+        assert.equal(r.error, "Agent not verified on-chain");
+      }
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+      assert.equal((verifier as any).replayCache.size, 1);
+      assert.equal((verifier as any).replaySignerCounts.size, 1);
+
+      // And after they settle.
+      const after = await verifier.verify(
+        await signedParamsAt(now, "/api/after"),
+      );
+      assert.equal(after.valid, true, after.error);
+      assert.equal((verifier as any).replayCache.size, 2);
+    });
+
+    it("clearCache also clears in-flight replay keys", async () => {
+      const verifier = createVerifierWithMock();
+      (verifier as any).pendingReplayKeys.add("x");
+      verifier.clearCache();
+      assert.equal((verifier as any).pendingReplayKeys.size, 0);
+    });
+
+    it("keeps no entry for a request that fails a later check", async () => {
+      let verified = false;
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        { isVerifiedAgent: async () => verified },
+      );
+      const params = await signedParamsAt(Date.now());
+
+      const first = await verifier.verify(params);
+      assert.equal(first.valid, false);
+      assert.equal(first.error, "Agent not verified on-chain");
+
+      verified = true;
+      const second = await verifier.verify(params);
+      assert.equal(second.valid, true, second.error);
+
+      const third = await verifier.verify(params);
+      assert.equal(third.error, "Replay detected");
+    });
+
+    it("keeps no entry for a request whose on-chain lookup throws", async () => {
+      let failRpc = true;
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            if (failRpc) throw new Error("rpc down");
+            return true;
+          },
+        },
+      );
+      const params = await signedParamsAt(Date.now());
+
+      await assert.rejects(verifier.verify(params), /rpc down/);
+
+      failRpc = false;
+      const retry = await verifier.verify(params);
+      assert.equal(retry.valid, true, retry.error);
+    });
+
+    it("rejects new requests when the cache is full of live entries", async () => {
+      const verifier = createVerifierWithMock({ replayCacheMaxEntries: 2 });
+      const now = Date.now();
+      const a = await signedParamsAt(now, "/api/a");
+      const b = await signedParamsAt(now, "/api/b");
+      const c = await signedParamsAt(now, "/api/c");
+
+      assert.equal((await verifier.verify(a)).valid, true);
+      assert.equal((await verifier.verify(b)).valid, true);
+
+      const full = await verifier.verify(c);
+      assert.equal(full.valid, false);
+      assert.equal(full.error, "Replay cache full");
+
+      // Live entries were kept: earlier requests are still rejected.
+      for (const signature of signatureEncodings(a.signature)) {
+        const again = await verifier.verify({ ...a, signature });
+        assert.equal(again.valid, false);
+        assert.equal(again.error, "Replay detected");
+      }
+      const againB = await verifier.verify(b);
+      assert.equal(againB.error, "Replay detected");
+    });
+
+    it("prunes expired entries to make room", async () => {
+      const verifier = createVerifierWithMock({
+        replayCacheMaxEntries: 1,
+        maxAgeMs: 1_000,
+      });
+      const old = await signedParamsAt(Date.now() - 950, "/api/old");
+      assert.equal((await verifier.verify(old)).valid, true);
+
+      await sleep(100);
+
+      const fresh = await signedParamsAt(Date.now(), "/api/fresh");
+      const result = await verifier.verify(fresh);
+      assert.equal(result.valid, true, result.error);
+    });
+
+    it("fromConfig passes replayCacheMaxEntries through", async () => {
+      const verifier = SelfAgentVerifier.fromConfig({
+        registryAddress: FAKE_REGISTRY,
+        rpcUrl: FAKE_RPC,
+        replayCacheMaxEntries: 1,
+      });
+      (verifier as any).registry = createMockRegistry();
+      const now = Date.now();
+
+      const first = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(first.valid, true, first.error);
+      const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
+      assert.equal(second.error, "Replay cache full");
+    });
+  });
+
+  // ── 11b. Per-signer replay cache limit ──────────────────────────────
+  describe("replay cache per-signer limit", () => {
+    const OTHER_KEY =
+      "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+
+    /** Number of live replay entries counted against TEST_KEY's signer. */
+    function testSignerCount(verifier: SelfAgentVerifier): number | undefined {
+      return (verifier as any).replaySignerCounts.get(
+        `secp256k1:${TEST_ADDRESS.toLowerCase()}`,
+      );
+    }
+
+    it("rejects a signer at its limit while other signers are still accepted", async () => {
+      const verifier = createVerifierWithMock({
+        replayCacheMaxEntries: 10,
+        replayCacheMaxEntriesPerSigner: 2,
+      });
+      const now = Date.now();
+
+      for (const path of ["/api/a", "/api/b"]) {
+        const ok = await verifier.verify(await signedParamsAt(now, path));
+        assert.equal(ok.valid, true, ok.error);
+      }
+
+      const limited = await verifier.verify(
+        await signedParamsAt(now, "/api/c"),
+      );
+      assert.equal(limited.valid, false);
+      assert.equal(limited.error, "Replay cache signer limit reached");
+      assert.equal(limited.agentAddress, TEST_ADDRESS);
+
+      // Nothing was evicted: the first signer's entries still block replays.
+      const replay = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(replay.error, "Replay detected");
+
+      const other = await verifier.verify(
+        await signedParamsAt(now, "/api/c", OTHER_KEY),
+      );
+      assert.equal(other.valid, true, other.error);
+      assert.equal((verifier as any).replayCache.size, 3);
+    });
+
+    it("accepts the signer again once its entries expire", async () => {
+      const verifier = createVerifierWithMock({
+        maxAgeMs: 1_000,
+        replayCacheMaxEntriesPerSigner: 1,
+      });
+      const old = await signedParamsAt(Date.now() - 950, "/api/old");
+      assert.equal((await verifier.verify(old)).valid, true);
+
+      const blocked = await verifier.verify(
+        await signedParamsAt(Date.now(), "/api/blocked"),
+      );
+      assert.equal(blocked.error, "Replay cache signer limit reached");
+
+      await sleep(100);
+
+      const fresh = await verifier.verify(
+        await signedParamsAt(Date.now(), "/api/fresh"),
+      );
+      assert.equal(fresh.valid, true, fresh.error);
+      assert.equal(testSignerCount(verifier), 1);
+      assert.equal((verifier as any).replayCache.size, 1);
+    });
+
+    it("drops the count of a signer whose entries were all pruned", async () => {
+      const verifier = createVerifierWithMock({
+        maxAgeMs: 1_000,
+        replayCacheMaxEntries: 1,
+      });
+      const old = await signedParamsAt(Date.now() - 950, "/api/old");
+      assert.equal((await verifier.verify(old)).valid, true);
+      assert.equal(testSignerCount(verifier), 1);
+
+      await sleep(100);
+
+      const other = await verifier.verify(
+        await signedParamsAt(Date.now(), "/api/x", OTHER_KEY),
+      );
+      assert.equal(other.valid, true, other.error);
+      assert.equal(testSignerCount(verifier), undefined);
+      assert.equal((verifier as any).replaySignerCounts.size, 1);
+    });
+
+    it("does not count requests that fail verification", async () => {
+      let verified = false;
+      let failRpc = false;
+      const verifier = createVerifierWithMock(
+        { cacheTtlMs: 0, replayCacheMaxEntriesPerSigner: 1 },
+        {
+          isVerifiedAgent: async () => {
+            if (failRpc) throw new Error("rpc down");
+            return verified;
+          },
+        },
+      );
+      const now = Date.now();
+
+      for (const path of ["/api/a", "/api/b", "/api/c"]) {
+        const r = await verifier.verify(await signedParamsAt(now, path));
+        assert.equal(r.error, "Agent not verified on-chain");
+      }
+      failRpc = true;
+      await assert.rejects(
+        verifier.verify(await signedParamsAt(now, "/api/d")),
+        /rpc down/,
+      );
+      assert.equal(testSignerCount(verifier), undefined);
+      assert.equal((verifier as any).replaySignerCounts.size, 0);
+
+      failRpc = false;
+      verified = true;
+      const ok = await verifier.verify(await signedParamsAt(now, "/api/e"));
+      assert.equal(ok.valid, true, ok.error);
+      const limited = await verifier.verify(
+        await signedParamsAt(now, "/api/f"),
+      );
+      assert.equal(limited.error, "Replay cache signer limit reached");
+    });
+
+    it("does not let concurrent requests from one signer exceed the limit", async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const verifier = createVerifierWithMock(
+        { replayCacheMaxEntriesPerSigner: 2 },
+        {
+          isVerifiedAgent: async () => {
+            await gate;
+            return true;
+          },
+        },
+      );
+      const now = Date.now();
+      const params = await Promise.all(
+        ["/a", "/b", "/c", "/d", "/e"].map((p) => signedParamsAt(now, p)),
+      );
+
+      const pending = Promise.all(params.map((p) => verifier.verify(p)));
+      await sleep(0);
+      // All five are in flight; none is recorded or counted until it passes.
+      assert.equal((verifier as any).pendingReplayKeys.size, 5);
+      assert.equal(testSignerCount(verifier), undefined);
+      assert.equal((verifier as any).replayCache.size, 0);
+      release();
+      const results = await pending;
+
+      assert.equal(results.filter((r) => r.valid).length, 2);
+      assert.equal(
+        results.filter((r) => r.error === "Replay cache signer limit reached")
+          .length,
+        3,
+      );
+      assert.equal(testSignerCount(verifier), 2);
+    });
+
+    it("builder replayCachePerSignerLimit sets the limit", async () => {
+      const verifier = SelfAgentVerifier.create()
+        .registry(FAKE_REGISTRY)
+        .rpc(FAKE_RPC)
+        .replayCachePerSignerLimit(1)
+        .build();
+      (verifier as any).registry = createMockRegistry();
+      const now = Date.now();
+
+      const first = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(first.valid, true, first.error);
+      const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
+      assert.equal(second.error, "Replay cache signer limit reached");
+    });
+
+    it("fromConfig passes replayCacheMaxEntriesPerSigner through", async () => {
+      const verifier = SelfAgentVerifier.fromConfig({
+        registryAddress: FAKE_REGISTRY,
+        rpcUrl: FAKE_RPC,
+        replayCacheMaxEntriesPerSigner: 1,
+      });
+      (verifier as any).registry = createMockRegistry();
+      const now = Date.now();
+
+      const first = await verifier.verify(await signedParamsAt(now, "/api/a"));
+      assert.equal(first.valid, true, first.error);
+      const second = await verifier.verify(await signedParamsAt(now, "/api/b"));
+      assert.equal(second.error, "Replay cache signer limit reached");
+    });
+
+    it("defaults to 1,000, or the total capacity when that is lower", () => {
+      const base = { registryAddress: FAKE_REGISTRY, rpcUrl: FAKE_RPC };
+      assert.equal(
+        (new SelfAgentVerifier(base) as any).replayCacheMaxEntriesPerSigner,
+        1_000,
+      );
+      assert.equal(
+        (new SelfAgentVerifier({ ...base, replayCacheMaxEntries: 2 }) as any)
+          .replayCacheMaxEntriesPerSigner,
+        2,
+      );
+      assert.equal(
+        (
+          new SelfAgentVerifier({
+            ...base,
+            replayCacheMaxEntries: 5,
+            replayCacheMaxEntriesPerSigner: 5,
+          }) as any
+        ).replayCacheMaxEntriesPerSigner,
+        5,
+      );
+    });
+
+    it("rejects an invalid per-signer limit with RangeError", () => {
+      const base = { registryAddress: FAKE_REGISTRY, rpcUrl: FAKE_RPC };
+      for (const n of [0, -1, 1.5, NaN, Infinity, 10_001]) {
+        assert.throws(
+          () =>
+            new SelfAgentVerifier({
+              ...base,
+              replayCacheMaxEntriesPerSigner: n,
+            }),
+          RangeError,
+          `limit ${n}`,
+        );
+      }
+      assert.throws(
+        () =>
+          new SelfAgentVerifier({
+            ...base,
+            replayCacheMaxEntries: 10,
+            replayCacheMaxEntriesPerSigner: 11,
+          }),
+        RangeError,
+      );
+      assert.throws(
+        () =>
+          SelfAgentVerifier.create()
+            .registry(FAKE_REGISTRY)
+            .rpc(FAKE_RPC)
+            .replayCachePerSignerLimit(0)
+            .build(),
+        RangeError,
+      );
+      assert.throws(
+        () =>
+          SelfAgentVerifier.fromConfig({
+            ...base,
+            replayCacheMaxEntries: 100,
+            replayCacheMaxEntriesPerSigner: 101,
+          }),
+        RangeError,
+      );
     });
   });
 
@@ -557,6 +1150,141 @@ describe("SelfAgentVerifier", () => {
     });
   });
 
+  // ── Credential read failures ──────────────────────────────────────
+
+  describe("credentials unavailable", () => {
+    const POLICIES: Array<[string, Record<string, unknown>]> = [
+      ["minimum age", { minimumAge: 18 }],
+      ["OFAC", { requireOFACPassed: true }],
+      ["allowed nationalities", { allowedNationalities: ["US"] }],
+    ];
+    const FAILING_READS: Array<[string, () => Promise<unknown>]> = [
+      [
+        "throws",
+        async () => {
+          throw new Error("network timeout");
+        },
+      ],
+      ["returns null", async () => null],
+      ["returns undefined", async () => undefined],
+    ];
+
+    for (const [policyName, policy] of POLICIES) {
+      for (const [readName, read] of FAILING_READS) {
+        it(`fails closed with ${policyName} policy when the credentials read ${readName}`, async () => {
+          const verifier = createVerifierWithMock(policy, {
+            getAgentCredentials: read,
+          });
+
+          const result = await signAndVerify(verifier);
+
+          assert.equal(result.valid, false);
+          assert.equal(result.error, "Agent credentials unavailable");
+          assert.equal(result.credentials, undefined);
+          assert.equal(result.agentAddress, TEST_ADDRESS);
+        });
+      }
+    }
+
+    it("enforces a credential policy without an explicit includeCredentials", async () => {
+      const verifier = createVerifierWithMock(
+        { minimumAge: 18 },
+        {
+          getAgentCredentials: async () => ({
+            issuingState: "US",
+            name: ["Test"],
+            idNumber: "",
+            nationality: "US",
+            dateOfBirth: "2010-01-01",
+            gender: "M",
+            expiryDate: "2030-01-01",
+            olderThan: 16n,
+            ofac: [true, false, false],
+          }),
+        },
+      );
+
+      const result = await signAndVerify(verifier);
+
+      assert.equal(result.valid, false);
+      assert.match(result.error!, /minimum age/);
+    });
+
+    it("does not require credentials when no credential policy is configured", async () => {
+      for (const [, read] of FAILING_READS) {
+        const verifier = createVerifierWithMock(
+          { includeCredentials: true },
+          { getAgentCredentials: read },
+        );
+
+        const result = await signAndVerify(verifier);
+
+        assert.equal(result.valid, true);
+        assert.equal(result.credentials, undefined);
+      }
+    });
+
+    it("treats a minimum age of 0 as no credential policy", async () => {
+      const verifier = createVerifierWithMock(
+        { minimumAge: 0 },
+        {
+          getAgentCredentials: async () => {
+            throw new Error("network timeout");
+          },
+        },
+      );
+
+      const result = await signAndVerify(verifier);
+
+      assert.equal(result.valid, true);
+    });
+
+    it("rejects a cached status when the credentials read fails, and recovers after", async () => {
+      let statusReads = 0;
+      let credentialsAvailable = true;
+      const verifier = createVerifierWithMock(
+        {
+          minimumAge: 18,
+          enableReplayProtection: false,
+          cacheTtlMs: 60_000,
+        },
+        {
+          isVerifiedAgent: async () => {
+            statusReads++;
+            return true;
+          },
+          getAgentCredentials: async () => {
+            if (!credentialsAvailable) throw new Error("network timeout");
+            return {
+              issuingState: "US",
+              name: ["Test"],
+              idNumber: "",
+              nationality: "US",
+              dateOfBirth: "1990-01-01",
+              gender: "M",
+              expiryDate: "2030-01-01",
+              olderThan: 30n,
+              ofac: [true, false, false],
+            };
+          },
+        },
+      );
+
+      const first = await signAndVerify(verifier);
+      assert.equal(first.valid, true);
+
+      credentialsAvailable = false;
+      const second = await signAndVerify(verifier);
+      assert.equal(statusReads, 1, "second call should use the status cache");
+      assert.equal(second.valid, false);
+      assert.equal(second.error, "Agent credentials unavailable");
+
+      credentialsAvailable = true;
+      const third = await signAndVerify(verifier);
+      assert.equal(third.valid, true, "a failed read is not cached");
+    });
+  });
+
   // ── 19–20. Cache behavior ─────────────────────────────────────────
 
   describe("on-chain status cache", () => {
@@ -605,6 +1333,128 @@ describe("SelfAgentVerifier", () => {
         "after clearCache, registry should be called again",
       );
     });
+
+    it("defaults to a 10 second TTL", () => {
+      assert.equal(DEFAULT_CACHE_TTL_MS, 10_000);
+      const verifier = createVerifierWithMock();
+      assert.equal(
+        (verifier as unknown as { cacheTtlMs: number }).cacheTtlMs,
+        10_000,
+      );
+    });
+
+    it("re-reads the registry once a cached entry is older than the TTL", async (t) => {
+      let now = 1_700_000_000_000;
+      t.mock.method(Date, "now", () => now);
+      let statusReads = 0;
+      let providerReads = 0;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false, cacheTtlMs: 5_000 },
+        {
+          isVerifiedAgent: async () => {
+            statusReads++;
+            return true;
+          },
+          selfProofProvider: async () => {
+            providerReads++;
+            return SELF_PROVIDER;
+          },
+        },
+      );
+
+      await signAndVerify(verifier);
+      assert.equal(statusReads, 1);
+      assert.equal(providerReads, 1);
+
+      now += 4_999;
+      await signAndVerify(verifier);
+      assert.equal(statusReads, 1, "entry is still fresh within the TTL");
+      assert.equal(providerReads, 1, "provider is still fresh within the TTL");
+
+      now += 1;
+      await signAndVerify(verifier);
+      assert.equal(statusReads, 2, "entry expires at the TTL");
+      assert.equal(providerReads, 2, "provider expires with the same TTL");
+    });
+
+    it("picks up a deregistered agent once the default TTL elapses", async (t) => {
+      let now = 1_700_000_000_000;
+      t.mock.method(Date, "now", () => now);
+      let registered = true;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false },
+        { isVerifiedAgent: async () => registered },
+      );
+
+      assert.equal((await signAndVerify(verifier)).valid, true);
+
+      registered = false;
+      now += 10_000;
+      const result = await signAndVerify(verifier);
+      assert.equal(result.valid, false);
+      assert.equal(result.error, "Agent not verified on-chain");
+    });
+
+    it("picks up a Self provider change once the TTL elapses", async (t) => {
+      let now = 1_700_000_000_000;
+      t.mock.method(Date, "now", () => now);
+      let selfProvider = SELF_PROVIDER;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false, cacheTtlMs: 1_000 },
+        { selfProofProvider: async () => selfProvider },
+      );
+
+      assert.equal((await signAndVerify(verifier)).valid, true);
+
+      selfProvider = "0x2222222222222222222222222222222222222222";
+      now += 1_000;
+      assert.equal((await signAndVerify(verifier)).valid, false);
+    });
+
+    it("cacheTtlMs 0 reads the registry on every verify and stores nothing", async () => {
+      let statusReads = 0;
+      let providerReads = 0;
+      let registered = true;
+      const verifier = createVerifierWithMock(
+        { enableReplayProtection: false, cacheTtlMs: 0 },
+        {
+          isVerifiedAgent: async () => {
+            statusReads++;
+            return registered;
+          },
+          selfProofProvider: async () => {
+            providerReads++;
+            return SELF_PROVIDER;
+          },
+        },
+      );
+
+      assert.equal((await signAndVerify(verifier)).valid, true);
+      assert.equal((await signAndVerify(verifier)).valid, true);
+      assert.equal(statusReads, 2);
+      assert.equal(providerReads, 2);
+
+      const internals = verifier as unknown as {
+        cache: Map<string, unknown>;
+        selfProviderCache: unknown;
+      };
+      assert.equal(internals.cache.size, 0);
+      assert.equal(internals.selfProviderCache, null);
+
+      registered = false;
+      assert.equal((await signAndVerify(verifier)).valid, false);
+      assert.equal(statusReads, 3);
+    });
+
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      it(`rejects cacheTtlMs ${String(bad)} at construction`, () => {
+        assert.throws(
+          () => new SelfAgentVerifier({ cacheTtlMs: bad }),
+          (err: unknown) =>
+            err instanceof RangeError && /cacheTtlMs must be/.test(err.message),
+        );
+      });
+    }
   });
 
   // ── 21. Provider RPC error fails closed ────────────────────────────

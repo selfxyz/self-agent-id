@@ -8,7 +8,10 @@
 
 import { SelfAgent } from "@selfxyz/agent-sdk";
 import type { ServerConfig } from "../config.js";
-import { validateAuthenticatedFetchUrl } from "../egress.js";
+import {
+  fetchValidatedTarget,
+  validateAuthenticatedFetchUrl,
+} from "../egress.js";
 import {
   NO_AGENT_KEY_ERROR,
   OUTBOUND_TIMEOUT_MS,
@@ -80,7 +83,9 @@ export async function handleSignRequest(
  * Send a signed HTTP request as your agent and return the response.
  *
  * Follows up to 3 redirects by hand, re-checking the egress policy and
- * re-signing on every hop. A redirect that turns the request into a GET
+ * re-signing on every hop. Each hop connects only to the addresses the egress
+ * check resolved and approved (the hostname is kept for TLS and Host), so a
+ * second DNS answer cannot redirect the connection. A redirect that turns the request into a GET
  * (303, or 301/302 after POST) drops the body and Content-Type, and the next
  * hop is signed without a body. Each hop times out after 15 s; the response
  * body is capped at 10 KiB.
@@ -122,18 +127,19 @@ export async function handleAuthenticatedFetch(
 
   try {
     // Redirects are followed by hand so every hop passes the egress policy
-    // before it receives freshly signed headers.
+    // (scheme, allowlist, DNS + private ranges) before it receives freshly
+    // signed headers, and connects to the address that check approved.
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       const egressCheck = await validateAuthenticatedFetchUrl(url);
       if (!egressCheck.ok) {
         return toolError(`Authenticated fetch blocked: ${egressCheck.error}`);
       }
 
-      const response = await agent.fetch(url, {
+      const authHeaders = await agent.signRequest(method, url, body);
+      const response = await fetchValidatedTarget(egressCheck, {
         method,
         body,
-        headers,
-        redirect: "manual",
+        headers: { ...headers, ...authHeaders },
         signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS),
       });
 

@@ -68,17 +68,21 @@ Defaults to **testnet** (the SDK classes default to **mainnet**). Supports `link
 ```bash
 npx -p @selfxyz/agent-sdk self-agent register init --mode wallet-free --minimum-age 18 --out .self/session.json
 npx -p @selfxyz/agent-sdk self-agent register open --session .self/session.json   # prints the QR URL
-npx -p @selfxyz/agent-sdk self-agent register wait --session .self/session.json   # exit 0 done, 2 timeout
+npx -p @selfxyz/agent-sdk self-agent register wait --session .self/session.json   # exit 0 verified (fresh proof), 2 timeout
 npx -p @selfxyz/agent-sdk self-agent register export --session .self/session.json --unsafe --print-private-key
 ```
 
 ## Gotchas
 
-| Symptom                                | Fix                                                                                               |
-| -------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `Human has N agents (max 1)`           | `.sybilLimit(0)` or a higher number                                                               |
-| `Agent not verified on-chain` on POSTs | Body bytes changed: verify `req.rawBody`, not re-serialized JSON                                  |
-| `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge` |
-| `Timestamp expired or invalid`         | Clock skew over 5 min                                                                             |
+| Symptom                                | Fix                                                                                                                        |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `Human has N agents (max 1)`           | `.sybilLimit(0)` or a higher number                                                                                        |
+| `Agent not verified on-chain` on POSTs | Body bytes changed: verify `req.rawBody`, not re-serialized JSON                                                           |
+| `does not meet minimum age (got: 0)`   | Agent registered without an age disclosure: register with `minimumAge: 18`, or drop `.requireAge`                          |
+| `Timestamp expired or invalid`         | Timestamp over 5 min old or over 30 s ahead of the verifier's clock (`maxClockSkewMs`)                                     |
+| `Replay cache full`                    | More accepted requests per 5 min than `replayCacheMaxEntries` (default 10k): raise it                                      |
+| `Replay cache signer limit reached`    | One agent over `replayCacheMaxEntriesPerSigner` (default 1k) per 5.5 min: raise it (max = total)                           |
+| `Agent credentials unavailable`        | A credential requirement is set and the credentials read failed (RPC error): retry                                         |
+| Deregistered agent still accepted      | On-chain status is cached for 10 s by default: lower `.cacheTtl(ms)` for faster pickup (more RPC calls), or `0` to disable |
 
 Env: `SELF_AGENT_API_BASE` (default `https://agent-api.self.xyz`). License: [BUSL-1.1](../LICENSE).

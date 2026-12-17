@@ -111,12 +111,14 @@ export class Ed25519Agent {
    * Check whether this agent is registered with a human proof.
    *
    * The proof may have expired; use `getInfo().isVerified` to also require a fresh proof.
+   * (The registry's `isVerifiedAgent` now also requires a fresh proof, so it is not used here.)
    *
-   * @returns The registry's `isVerifiedAgent` result.
-   * @throws If the RPC call fails.
+   * @returns True if the agent key maps to an agent with a human proof.
+   * @throws If an RPC call fails.
    */
   async isRegistered(): Promise<boolean> {
-    return this.registry.isVerifiedAgent(this._agentKey);
+    const agentId = await this.registry.getAgentId(this._agentKey);
+    return agentId > 0n && (await this.registry.hasHumanProof(agentId));
   }
 
   /**

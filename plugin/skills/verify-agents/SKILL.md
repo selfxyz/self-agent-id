@@ -290,16 +290,18 @@ if (result.valid) {
 The verifier executes checks in this order:
 
 1. **Header extraction** — Extract `x-self-agent-signature` and `x-self-agent-timestamp` (plus `x-self-agent-key` / `x-self-agent-keytype` for Ed25519). Missing headers result in immediate rejection.
-2. **Timestamp window** — Reject if the timestamp is more than 5 minutes old (configurable).
+2. **Timestamp window** — Reject if the timestamp is more than 5 minutes old or more than 30 seconds in the future (both configurable).
 3. **Signature recovery** — Reconstruct the signed message and recover the signer (ECDSA) or verify the Ed25519 signature. The identity comes from the signature, not the address header.
-4. **Replay check** — Reject a signature already seen (default on).
+4. **Replay check** — Accept each signer + signed message once, whatever the signature encoding (default on). Fails closed with `Replay cache full` when the cache holds `replayCacheMaxEntries` unexpired entries, and with `Replay cache signer limit reached` when one signer holds `replayCacheMaxEntriesPerSigner` (default 1,000; builder `.replayCachePerSignerLimit(n)`) — size the latter at or above one agent's peak accepted requests per `maxAgeMs + maxClockSkewMs`.
 5. **On-chain proof** — `registry.isVerifiedAgent(agentKey)` (proof present) and `isProofFresh(agentId)` (not expired).
 6. **Provider check** — `getProofProvider(agentId)` must match Self Protocol (default on).
 7. **Sybil check** — `getAgentCountForHuman(nullifier) <= maxAgentsPerHuman` (default 1).
-8. **Credential checks** — If `.requireAge(n)`, `.requireOFAC()` or `.requireNationality(...)` is set, read `getAgentCredentials(agentId)` and verify.
+8. **Credential checks** — If `.requireAge(n)`, `.requireOFAC()` or `.requireNationality(...)` is set, read `getAgentCredentials(agentId)` and verify. If the credentials cannot be read, verification fails closed with `"Agent credentials unavailable"`.
 9. **Rate limiting** — If configured, check per-agent request rate.
 
 Each check short-circuits on failure, returning `{ valid: false, error: "..." }`.
+
+The on-chain reads in steps 5–7 (and the Self provider address) are cached per agent for `cacheTtlMs` / `.cacheTtl(ms)`, default 10 seconds. An agent that is deregistered or whose proof is revoked can still be accepted until its cached status expires. A shorter TTL picks up registry changes sooner but makes more RPC calls; `0` disables caching so every request reads the registry. Negative, NaN or non-finite values throw a `RangeError` when the verifier is built.
 
 ## Contract Addresses for Verification
 

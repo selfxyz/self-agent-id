@@ -7,16 +7,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { McpConfig } from "@/lib/mcp/config";
 
+// Stands in for the pinned-address request; the egress check itself is real.
 const fetchMock = vi.fn();
 const signRequestMock = vi.fn();
 // A `function` (not an arrow) so Vitest 4 lets the handler call it with `new`.
 const selfAgentCtorMock = vi.fn(function () {
-  return { fetch: fetchMock, signRequest: signRequestMock };
+  return { signRequest: signRequestMock };
 });
 const lookupMock = vi.fn();
 
 vi.mock("@selfxyz/agent-sdk", () => ({ SelfAgent: selfAgentCtorMock }));
 vi.mock("node:dns/promises", () => ({ lookup: lookupMock }));
+vi.mock("@/lib/mcp/egress", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/mcp/egress")>()),
+  fetchValidatedTarget: fetchMock,
+}));
 
 const { handleAuthenticatedFetch, handleSignRequest } =
   await import("@/lib/mcp/handlers/auth");
@@ -31,6 +36,9 @@ const baseConfig: McpConfig = {
   registryAddress: "0x0000000000000000000000000000000000000000",
 };
 
+const PUBLIC_IP = [{ address: "93.184.216.34", family: 4 }];
+const SIGNED = { "x-self-agent-signature": "0xsig" };
+
 type ToolResult = { content: Array<{ text: string }>; isError?: boolean };
 
 /**
@@ -44,7 +52,7 @@ function text(result: unknown): string {
 }
 
 /**
- * Build a redirect response for the mocked SDK fetch.
+ * Build a redirect response for the mocked request.
  *
  * @param location - Value of the Location header.
  * @param status - Redirect status code (default 302).
@@ -69,8 +77,10 @@ const get = (url: string) => ({
 describe("mcp auth handlers", () => {
   beforeEach(() => {
     fetchMock.mockReset();
+    signRequestMock.mockReset();
+    signRequestMock.mockResolvedValue(SIGNED);
     lookupMock.mockReset();
-    lookupMock.mockResolvedValue([{ address: "93.184.216.34", family: 4 }]);
+    lookupMock.mockResolvedValue(PUBLIC_IP);
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -116,13 +126,25 @@ describe("mcp auth handlers", () => {
       baseConfig,
     );
 
-    expect(fetchMock).toHaveBeenCalledWith("https://api.example.com/v1/chat", {
-      method: "POST",
-      body: '{"q":"hello"}',
-      headers: { "Content-Type": "application/json" },
-      redirect: "manual",
-      signal: expect.any(AbortSignal),
-    });
+    expect(signRequestMock).toHaveBeenCalledWith(
+      "POST",
+      "https://api.example.com/v1/chat",
+      '{"q":"hello"}',
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      {
+        ok: true,
+        url: new URL("https://api.example.com/v1/chat"),
+        host: "api.example.com",
+        addresses: PUBLIC_IP,
+      },
+      {
+        method: "POST",
+        body: '{"q":"hello"}',
+        headers: { "Content-Type": "application/json", ...SIGNED },
+        signal: expect.any(AbortSignal),
+      },
+    );
     expect(JSON.parse(text(result))).toEqual({
       status: 200,
       url: "https://api.example.com/v1/chat",
@@ -160,11 +182,19 @@ describe("mcp auth handlers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     // The GET hop is signed without the body and drops its Content-Type.
     expect(fetchMock.mock.calls[0][1]).toMatchObject({
-      headers: { "Content-Type": "text/plain" },
+      headers: { "Content-Type": "text/plain", ...SIGNED },
     });
     expect(fetchMock.mock.calls[1]).toEqual([
-      "https://api.example.com/next",
-      expect.objectContaining({ method: "GET", body: undefined, headers: {} }),
+      expect.objectContaining({ url: new URL("https://api.example.com/next") }),
+      expect.objectContaining({
+        method: "GET",
+        body: undefined,
+        headers: SIGNED,
+      }),
+    ]);
+    expect(signRequestMock.mock.calls).toEqual([
+      ["POST", "https://api.example.com/start", "x"],
+      ["GET", "https://api.example.com/next", undefined],
     ]);
     expect(lookupMock).toHaveBeenCalledTimes(2);
     expect(JSON.parse(text(result))).toMatchObject({
@@ -189,7 +219,7 @@ describe("mcp auth handlers", () => {
     expect(fetchMock.mock.calls[1][1]).toMatchObject({
       method: "POST",
       body: "x",
-      headers: { "Content-Type": "text/plain" },
+      headers: { "Content-Type": "text/plain", ...SIGNED },
     });
   });
 
@@ -208,6 +238,92 @@ describe("mcp auth handlers", () => {
     errorSpy.mockRestore();
   });
 
+  it("connects to the address the egress check approved for each hop", async () => {
+    // Each name is resolved once, by the egress check; a later answer for the
+    // same name is never consulted for that hop's connection.
+    lookupMock
+      .mockResolvedValueOnce(PUBLIC_IP)
+      .mockResolvedValue([{ address: "10.0.0.7", family: 4 }]);
+    fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+
+    await handleAuthenticatedFetch(
+      get("https://api.example.com/x"),
+      baseConfig,
+    );
+
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toMatchObject({
+      host: "api.example.com",
+      addresses: PUBLIC_IP,
+    });
+  });
+
+  it("blocks a redirect to a host that resolves to a private address", async () => {
+    lookupMock
+      .mockResolvedValueOnce(PUBLIC_IP)
+      .mockResolvedValueOnce([{ address: "192.168.1.10", family: 4 }]);
+    fetchMock.mockResolvedValueOnce(redirect("https://next.example.net/x"));
+
+    const result = await handleAuthenticatedFetch(
+      get("https://api.example.com/start"),
+      baseConfig,
+    );
+
+    expect(text(result)).toContain("Authenticated fetch blocked");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signRequestMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies the allowed-host list to redirect targets", async () => {
+    vi.stubEnv("MCP_AUTH_FETCH_ALLOWED_HOSTS", "api.example.com");
+    fetchMock.mockResolvedValueOnce(redirect("https://other.example.com/x"));
+
+    const result = await handleAuthenticatedFetch(
+      get("https://api.example.com/start"),
+      baseConfig,
+    );
+
+    expect(text(result)).toContain("not allowed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends to an allowlisted host through the pinned address", async () => {
+    vi.stubEnv("MCP_AUTH_FETCH_ALLOWED_HOSTS", "*.example.com");
+    fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+
+    const result = await handleAuthenticatedFetch(
+      get("https://api.example.com/ping"),
+      baseConfig,
+    );
+
+    expect(JSON.parse(text(result))).toMatchObject({ status: 200, body: "ok" });
+    expect(fetchMock.mock.calls[0][0]).toMatchObject({
+      host: "api.example.com",
+      addresses: PUBLIC_IP,
+    });
+  });
+
+  it("re-signs for the new URL on a cross-origin redirect", async () => {
+    fetchMock
+      .mockResolvedValueOnce(redirect("https://other.example.org/landing?a=1"))
+      .mockResolvedValueOnce(new Response("done", { status: 200 }));
+
+    await handleAuthenticatedFetch(
+      get("https://api.example.com/start"),
+      baseConfig,
+    );
+
+    expect(signRequestMock.mock.calls[1]).toEqual([
+      "GET",
+      "https://other.example.org/landing?a=1",
+      undefined,
+    ]);
+    expect(fetchMock.mock.calls[1][0]).toMatchObject({
+      host: "other.example.org",
+    });
+  });
+
   it("stops after 3 redirects", async () => {
     fetchMock.mockImplementation(async () => redirect("/again"));
     const result = await handleAuthenticatedFetch(
@@ -216,6 +332,7 @@ describe("mcp auth handlers", () => {
     );
     expect(text(result)).toContain("more than 3 redirects");
     expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(lookupMock).toHaveBeenCalledTimes(4);
   });
 
   it("caps the response body it reads", async () => {
