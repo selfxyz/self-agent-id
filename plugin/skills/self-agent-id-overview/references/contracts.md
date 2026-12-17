@@ -53,7 +53,7 @@ The primary registration entry point for Self Protocol. Submits the ZK proof to 
 function isVerifiedAgent(bytes32 agentKey) external view returns (bool);
 ```
 
-Check if an agent key maps to a registered agent with a human proof. Returns `false` if the agent key is unregistered or the proof has been revoked. It does **not** check expiry — combine it with `isProofFresh(agentId)` (the API's `isVerified` is `hasHumanProof && isProofFresh`).
+Check if an agent key maps to a registered agent with a human proof. Returns `false` if the agent key is unregistered or the proof has been revoked. Newer registry implementations also return `false` once the proof has expired (`block.timestamp >= proofExpiresAt`; a refresh restores it); older deployments do not, so keep pairing it with `isProofFresh`. To check registration regardless of expiry, use `getAgentId(agentKey)` + `hasHumanProof(agentId)`.
 
 #### getAgentId
 
@@ -239,17 +239,17 @@ Only `SelfHumanProofProvider` (strength **100**) is approved today. The SDK's `g
 
 ## SelfFreshnessChecker (not deployed)
 
-Stateless view wrapper; "fresh" = registered within `freshnessThreshold` blocks.
+Stateless view wrapper; "fresh" = `hasHumanProof && isProofFresh` (the registry's `proofExpiresAt`, extended by refresh).
 
 | Function                        | Returns                                   | Description                                         |
 | ------------------------------- | ----------------------------------------- | --------------------------------------------------- |
 | `validateAgent(agentId)`        | `(bool, bool, uint256, uint256, address)` | valid, fresh, registeredAt, blockAge, proofProvider |
-| `isValidAgent(agentId)`         | `bool`                                    | `hasHumanProof` AND within threshold                |
+| `isValidAgent(agentId)`         | `bool`                                    | `hasHumanProof` AND `isProofFresh`                  |
 | `validateBatch(agentIds)`       | `bool[]`                                  | Batch `isValidAgent`                                |
-| `freshnessThreshold()`          | `uint256`                                 | Default 6,307,200 blocks                            |
-| `setFreshnessThreshold(blocks)` | —                                         | Owner-only; `0` = registered this block only        |
+| `freshnessThreshold()`          | `uint256`                                 | Legacy; no effect on results                        |
+| `setFreshnessThreshold(blocks)` | —                                         | Owner-only; legacy, no effect on results            |
 
-The default 6,307,200 blocks is **≈73 days** at Celo's ~1 s block time (the source comment assumes 5 s blocks / ~1 year). It is independent of the registry's own expiry (`proofExpiresAt`, `maxProofAge` default 365 days) — for expiry, use `registry.isProofFresh(agentId)`.
+Freshness follows the registry's own expiry (`proofExpiresAt`: `maxProofAge`, default 365 days, capped by document expiry), so a refreshed agent is fresh again. `registeredAt` / `blockAge` are informational only; `freshnessThreshold` is kept for ABI compatibility and does not affect results.
 
 ## Celo Agent Visa
 

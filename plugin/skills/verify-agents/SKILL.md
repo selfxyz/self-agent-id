@@ -176,11 +176,11 @@ Note on replay protection: the MCP server's replay cache is per instance and is 
 | Need                       | Read from the registry (deployed)                                     | Optional wrapper (in `contracts/src`, **not deployed**)                                         |
 | -------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | Strength score 0-100       | `IHumanProofProvider(getProofProvider(id)).verificationStrength()`    | `SelfReputationSignal.getReputationScore(id)` / `getReputation(id)` / `getReputationBatch(ids)` |
-| Proof not expired          | `isProofFresh(id)` (`block.timestamp < proofExpiresAt`, max 365 days) | —                                                                                               |
-| Registered recently enough | `agentRegisteredAt(id)` (block number)                                | `SelfFreshnessChecker.isValidAgent(id)` / `validateAgent(id)` / `validateBatch(ids)`            |
+| Proof not expired          | `isProofFresh(id)` (`block.timestamp < proofExpiresAt`, max 365 days) | `SelfFreshnessChecker.isValidAgent(id)` / `validateAgent(id)` / `validateBatch(ids)`            |
+| Registered recently enough | `agentRegisteredAt(id)` (block number)                                | —                                                                                               |
 
 - Self agents always score **100** (`SelfHumanProofProvider.verificationStrength()`); it is the only approved provider. REST: `GET /api/reputation/{chainId}/{agentId}` returns `{ score, providerName, proofType, … }`.
-- `SelfFreshnessChecker` is block-based: default threshold 6,307,200 blocks ≈ **73 days** at Celo's ~1 s blocks, owner-settable via `setFreshnessThreshold(blocks)`. `0` is the strictest setting (only agents registered in the current block pass), not "disabled". It is independent of `isProofFresh`.
+- `SelfFreshnessChecker` uses the registry's expiry: fresh = `hasHumanProof && isProofFresh`, so a refreshed agent is fresh again. `blockAge` is informational; `freshnessThreshold` / `setFreshnessThreshold` remain for ABI compatibility and do not affect results.
 - The deployed ERC-8004 registries are for feedback/attestations, not scores: `SelfReputationRegistry.getSummary(agentId, clients, tag1, tag2)` and `SelfValidationRegistry.getLatestFreshness(agentId)` (Self's daily `isProofFresh` attestation). See [contracts.md](../self-agent-id-overview/references/contracts.md).
 
 ---
@@ -314,15 +314,15 @@ Each check short-circuits on failure, returning `{ valid: false, error: "..." }`
 
 ## Troubleshooting
 
-| Symptom                                                                         | Cause                                         | Resolution                                                                                                                                        |
-| ------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Verification returns "Agent was not verified by Self — proof provider mismatch" | Agent was verified by a non-Self provider     | Confirm the agent registered through Self Protocol. Check `getProofProvider(agentId)` against the known Self provider address.                    |
-| Verification returns "Agent not verified on-chain"                              | The signing key has no active human proof     | The key is not registered, or the agent was deregistered / its proof revoked. Check the network, or register the agent.                           |
-| Verification returns "Agent's human proof has expired"                          | `proofExpiresAt` has passed                   | Ask the human to refresh the proof in place (`requestProofRefresh` / `POST /api/agent/refresh`); deregister + re-register if refresh returns 422. |
-| `SelfFreshnessChecker.isValidAgent` returns false                               | Registered more blocks ago than the threshold | Default window is 6,307,200 blocks (≈73 days). Refresh does not reset `agentRegisteredAt`; re-register or raise the threshold on your deployment. |
-| Middleware rejects all requests with 401                                        | Missing headers or a re-serialized body       | Verify the middleware sees `x-self-agent-signature` and `x-self-agent-timestamp` (case-insensitive) and the raw body bytes the agent signed.      |
-| Sybil check fails unexpectedly                                                  | `sybilLimit` set too low                      | If the human legitimately has multiple agents, increase the `sybilLimit()` value in the verifier config.                                          |
-| RPC errors during on-chain verification                                         | Wrong network or RPC endpoint                 | Ensure the verifier's `network` matches the network the agent registered on. Check RPC URL connectivity.                                          |
+| Symptom                                                                         | Cause                                          | Resolution                                                                                                                                        |
+| ------------------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Verification returns "Agent was not verified by Self — proof provider mismatch" | Agent was verified by a non-Self provider      | Confirm the agent registered through Self Protocol. Check `getProofProvider(agentId)` against the known Self provider address.                    |
+| Verification returns "Agent not verified on-chain"                              | The signing key has no active human proof      | The key is not registered, or the agent was deregistered / its proof revoked. Check the network, or register the agent.                           |
+| Verification returns "Agent's human proof has expired"                          | `proofExpiresAt` has passed                    | Ask the human to refresh the proof in place (`requestProofRefresh` / `POST /api/agent/refresh`); deregister + re-register if refresh returns 422. |
+| `SelfFreshnessChecker.isValidAgent` returns false                               | No human proof, or `proofExpiresAt` has passed | Same as the expired-proof row above: refresh the proof in place, or register if the agent has no proof.                                           |
+| Middleware rejects all requests with 401                                        | Missing headers or a re-serialized body        | Verify the middleware sees `x-self-agent-signature` and `x-self-agent-timestamp` (case-insensitive) and the raw body bytes the agent signed.      |
+| Sybil check fails unexpectedly                                                  | `sybilLimit` set too low                       | If the human legitimately has multiple agents, increase the `sybilLimit()` value in the verifier config.                                          |
+| RPC errors during on-chain verification                                         | Wrong network or RPC endpoint                  | Ensure the verifier's `network` matches the network the agent registered on. Check RPC URL connectivity.                                          |
 
 ## Reference Documentation
 
