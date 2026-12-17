@@ -38,6 +38,8 @@ const registry = {
   isVerifiedAgent: vi.fn(),
   getAgentId: vi.fn(),
   getAgentCredentials: vi.fn(),
+  agentConfigId: vi.fn(),
+  configIds: vi.fn(),
 };
 
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: mockCheckRateLimit }));
@@ -587,6 +589,7 @@ describe("GET /api/agent/register/status", () => {
       nationality: "FRA",
       olderThan: 18,
       ofac: [true, false, false],
+      ofacClear: false,
       issuingState: null,
       dateOfBirth: null,
       gender: "M",

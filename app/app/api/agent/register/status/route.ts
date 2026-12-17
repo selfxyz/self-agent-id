@@ -128,7 +128,7 @@ export async function GET(req: NextRequest) {
     const registry = typedRegistry(networkConfig.registryAddress, provider);
     const raw = await registry.getAgentCredentials(agentId);
     credentials = {
-      ...publicCredentials(raw),
+      ...(await publicCredentials(registry, agentId, raw)),
       issuingState: disclosed(raw.issuingState),
       dateOfBirth: disclosed(raw.dateOfBirth),
       gender: disclosed(raw.gender),

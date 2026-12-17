@@ -73,7 +73,7 @@ app.get("/api/profile", (req: Request, res: Response) => {
     address: agent.address,
     nationality: agent.credentials?.nationality,
     olderThan: Number(agent.credentials?.olderThan ?? 0),
-    ofacClear: agent.credentials?.ofac[0], // the flag requireOFAC() checks
+    ofacClear: agent.ofacClear, // the rule requireOFAC() applies; not the raw ofac flags
     agentCount: agent.agentCount.toString(),
   });
 });
@@ -471,6 +471,8 @@ interface ISelfAgentRegistry {
     function getAgentCredentials(uint256 agentId) external view returns (AgentCredentials memory);
     function getHumanNullifier(uint256 agentId) external view returns (uint256);
     function getAgentCountForHuman(uint256 nullifier) external view returns (uint256);
+    function agentConfigId(uint256 agentId) external view returns (bytes32);
+    function configIds(uint256 index) external view returns (bytes32);
 }
 
 contract MyAgentGatedService {
@@ -505,6 +507,15 @@ contract MyAgentGatedService {
         _;
     }
 
+    /// @dev Same rule as the SDK: registered under a config that enforces OFAC (3-5), and both
+    ///      name checks passed. The flags alone can hide a passport-number match.
+    function _ofacClear(uint256 agentId, bool[3] memory ofac) internal view returns (bool) {
+        bytes32 id = registry.agentConfigId(agentId);
+        bool enforced = id != bytes32(0)
+            && (id == registry.configIds(3) || id == registry.configIds(4) || id == registry.configIds(5));
+        return enforced && ofac[1] && ofac[2];
+    }
+
     modifier onlyVerifiedAgent(uint256 agentId) {
         // 1. Human proof exists and has not expired
         if (!registry.hasHumanProof(agentId)) revert NotVerifiedAgent();
@@ -518,7 +529,7 @@ contract MyAgentGatedService {
         ISelfAgentRegistry.AgentCredentials memory creds = registry.getAgentCredentials(agentId);
         if (creds.olderThan < minAge) revert AgeRequirementNotMet(creds.olderThan, minAge);
         if (requireOFACCheck) {
-            if (!creds.ofac[0]) revert OFACCheckFailed(); // same flag as the SDK
+            if (!_ofacClear(agentId, creds.ofac)) revert OFACCheckFailed();
         }
 
         // 4. Sybil check
