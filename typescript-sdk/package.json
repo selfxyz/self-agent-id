@@ -1,6 +1,6 @@
 {
   "name": "@selfxyz/agent-sdk",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "TypeScript SDK for Self Agent ID — agent signing + service verification",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
