@@ -21,10 +21,18 @@ contract MockHumanProofProvider is IHumanProofProvider {
         shouldVerify = _shouldVerify;
     }
 
+    /// @notice providerData received on the most recent verifyHumanProof call
+    bytes public lastData;
+
     function verifyHumanProof(
         bytes calldata,
-        bytes calldata
-    ) external view override returns (bool verified, uint256 nullifier) {
+        bytes calldata data
+    )
+        external
+        override
+        returns (bool verified, uint256 nullifier)
+    {
+        lastData = data;
         return (shouldVerify, nextNullifier);
     }
 
