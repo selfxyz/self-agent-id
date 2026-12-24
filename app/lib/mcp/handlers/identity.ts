@@ -12,7 +12,7 @@
 
 import { safeErrorDescription } from "@/lib/agent-api-helpers";
 import { ethers } from "ethers";
-import { SelfAgent } from "@selfxyz/agent-sdk";
+import { NETWORKS, SelfAgent } from "@selfxyz/agent-sdk";
 import { rpcUrlFor, type McpConfig } from "../config";
 import {
   apiErrorText,
@@ -21,6 +21,8 @@ import {
   toolError,
   toolSuccess,
 } from "../utils";
+import { typedRegistry } from "@/lib/contract-types";
+import { isOfacClear } from "@/lib/ofac";
 import { renderQrBase64 } from "@/lib/render-qr";
 import { POST as registerPOST } from "@/app/api/agent/register/route";
 import { GET as registerStatusGET } from "@/app/api/agent/register/status/route";
@@ -141,6 +143,14 @@ export async function handleGetIdentity(
       agent.getCredentials(),
       agent.getVerificationStrength(),
     ]);
+    const ofacClear = await isOfacClear(
+      typedRegistry(
+        NETWORKS[network].registryAddress,
+        new ethers.JsonRpcProvider(rpcUrlFor(config, network)),
+      ),
+      info.agentId,
+      credentials?.ofac as boolean[] | undefined,
+    );
     const verified = info.isVerified && info.isProofFresh;
 
     return toolSuccess({
@@ -156,7 +166,10 @@ export async function handleGetIdentity(
       nullifier: info.nullifier.toString(),
       agentCount: Number(info.agentCount),
       verificationStrength,
-      credentials_summary: formatCredentialsSummary(credentials, verified),
+      credentials_summary: formatCredentialsSummary(
+        credentials && { ...credentials, ofacClear },
+        verified,
+      ),
       network,
     });
   } catch (err) {

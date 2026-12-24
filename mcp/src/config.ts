@@ -12,6 +12,7 @@
 import { ethers } from "ethers";
 import { NETWORKS, typedRegistry } from "@selfxyz/agent-sdk";
 import type { NetworkName, TypedRegistryContract } from "@selfxyz/agent-sdk";
+import type { ConfigReader } from "./ofac.js";
 
 /** Default REST API base (the hosted Self Agent ID API). */
 export const DEFAULT_API_BASE = "https://agent-api.self.xyz";
@@ -109,6 +110,29 @@ export function registryFor(
     NETWORKS[network].registryAddress,
     provider as unknown as Parameters<typeof typedRegistry>[1],
   );
+}
+
+/**
+ * Connect to a network's registry for its verification-config getters.
+ *
+ * Separate from registryFor because the SDK's ABI (<= 0.4.0) has no configIds.
+ *
+ * @param config - Server config (for the RPC URL).
+ * @param network - Network to read.
+ * @returns The config getters.
+ */
+export function configReaderFor(
+  config: ServerConfig,
+  network: NetworkName,
+): ConfigReader {
+  return new ethers.Contract(
+    NETWORKS[network].registryAddress,
+    [
+      "function agentConfigId(uint256 agentId) view returns (bytes32)",
+      "function configIds(uint256 index) view returns (bytes32)",
+    ],
+    new ethers.JsonRpcProvider(rpcUrlFor(config, network)),
+  ) as unknown as ConfigReader;
 }
 
 /**
