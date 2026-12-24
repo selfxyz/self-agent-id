@@ -17,7 +17,6 @@ import { ethers } from "ethers";
 import {
   buildAdvancedRegisterUserDataAscii,
   buildWalletFreeRegisterUserDataAscii,
-  signRegistrationChallenge,
   getRegistrationConfigIndex,
   type RegistrationDisclosures,
 } from "@selfxyz/agent-sdk";
@@ -54,6 +53,7 @@ import {
   verifyEd25519Signature,
 } from "@/lib/ed25519";
 import { typedRegistry } from "@/lib/contract-types";
+import { signRegistrationChallenge } from "@/lib/registration-challenge";
 import {
   MODES_REQUIRING_HUMAN,
   REGISTRATION_MODES,
@@ -164,6 +164,10 @@ export async function POST(req: NextRequest) {
   const secret = requireSessionSecret();
   if (secret instanceof Response) return secret;
 
+  // The agent's challenge signature covers the config index, so the same
+  // value must be used for the challenge and for the userData config digit.
+  const configIndex = getRegistrationConfigIndex(disclosures);
+
   try {
     // ── Generate agent keypair or verify the agent's Ed25519 signature ────
     let agentPrivateKey: string | undefined;
@@ -175,6 +179,8 @@ export async function POST(req: NextRequest) {
       // ed25519-linked: the human's wallet is the guardian.
       agentAddress = deriveEd25519Address(ed25519Pubkey);
       humanAddress = humanAddress ?? agentAddress;
+      // Signed in the challenge and encoded in userData; must stay identical.
+      const guardian = mode === "ed25519-linked" ? humanAddress : undefined;
 
       let nonce: bigint;
       try {
@@ -191,6 +197,8 @@ export async function POST(req: NextRequest) {
         chainId: BigInt(networkConfig.chainId),
         registryAddress: networkConfig.registryAddress,
         nonce,
+        guardian,
+        configIndex,
       });
       if (
         !verifyEd25519Signature(ed25519Signature, challengeHash, ed25519Pubkey)
@@ -199,14 +207,11 @@ export async function POST(req: NextRequest) {
       }
 
       userDefinedData = buildEd25519UserData({
-        configIndex: getRegistrationConfigIndex(disclosures),
+        configIndex,
         ed25519Pubkey,
         signature: ed25519Signature,
         extKpub: computeExtKpub(ed25519Pubkey),
-        guardian:
-          mode === "ed25519-linked"
-            ? humanAddress.slice(2).toLowerCase()
-            : undefined,
+        guardian: guardian?.slice(2).toLowerCase(),
       });
     } else {
       // linked / privy / smartwallet: server-generated agent key bound to the
@@ -220,10 +225,14 @@ export async function POST(req: NextRequest) {
 
       // Nonce is 0 for freshly generated agent wallets (never registered before)
       const signedChallenge = await signRegistrationChallenge(agentPrivateKey, {
-        humanIdentifier: humanAddress,
+        humanAddress,
         chainId: networkConfig.chainId,
         registryAddress: networkConfig.registryAddress,
         nonce: 0,
+        // wallet-free userData carries no guardian here, so none is signed
+        configIndex,
+        // Signed action must match the userData builder chosen below
+        action: mode === "wallet-free" ? "W" : "K",
       });
 
       userDefinedData =
@@ -298,7 +307,7 @@ export async function POST(req: NextRequest) {
       agentAddress,
       network,
       mode,
-      configIndex: getRegistrationConfigIndex(disclosures),
+      configIndex,
       expiresAt,
       timeRemainingMs,
       humanInstructions: humanInstructions("qr-ready"),

@@ -190,14 +190,21 @@ const seedHex = process.env.ED25519_SEED!; // 64 hex chars, no 0x
 const seed = Uint8Array.from(Buffer.from(seedHex, "hex"));
 const pubkey = Buffer.from(await ed.getPublicKeyAsync(seed)).toString("hex");
 const humanAddress = "0x..."; // omit for mode "ed25519"
+const disclosures = { minimumAge: 18, ofac: true } as const;
 
-// 1. Get the challenge (include humanAddress for ed25519-linked)
+// 1. Get the challenge (include humanAddress for ed25519-linked). The challenge
+//    covers the guardian and config index, so send the same disclosures as step 3.
 const { challengeHash } = await fetch(
   `${API}/api/agent/register/ed25519-challenge`,
   {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pubkey, network: "testnet", humanAddress }),
+    body: JSON.stringify({
+      pubkey,
+      network: "testnet",
+      humanAddress,
+      disclosures,
+    }),
   },
 ).then((r) => r.json());
 
@@ -210,7 +217,7 @@ const signature = Buffer.from(
 const session = await requestRegistration({
   mode: "ed25519-linked",
   network: "testnet",
-  disclosures: { minimumAge: 18, ofac: true },
+  disclosures,
   humanAddress,
   ed25519Pubkey: pubkey,
   ed25519Signature: signature,

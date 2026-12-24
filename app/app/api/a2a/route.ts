@@ -1178,7 +1178,7 @@ const REGISTER_ASK = reply(
     "",
     '- wallet-free: no keys or wallet needed; the server generates the agent key. { "intent": "register", "mode": "wallet-free" }',
     '- linked: the human\'s wallet owns the agent. { "intent": "register", "mode": "linked", "humanAddress": "0x..." }',
-    "- ed25519 / ed25519-linked: bring your own Ed25519 key. First POST /api/agent/register/ed25519-challenge with { pubkey, network }, sign the returned challengeHash bytes, then send ed25519Pubkey (64 hex) and ed25519Signature (128 hex).",
+    "- ed25519 / ed25519-linked: bring your own Ed25519 key. First POST /api/agent/register/ed25519-challenge with { pubkey, network } (plus the same humanAddress, mode and disclosures you will register with; the challenge covers them), sign the returned challengeHash bytes, then send ed25519Pubkey (64 hex) and ed25519Signature (128 hex).",
     "",
     `Add "network": "testnet" for Celo Sepolia (mock documents allowed) or "network": "mainnet" for Celo; the default is ${DEFAULT_API_NETWORK}.`,
   ),

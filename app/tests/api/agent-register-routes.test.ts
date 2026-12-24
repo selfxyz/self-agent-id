@@ -10,6 +10,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ethers } from "ethers";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { jsonBody, makeNextRequest } from "./test-utils";
 import {
@@ -66,14 +67,23 @@ function ed25519Keypair() {
  *
  * @param secretKey - Ed25519 secret key.
  * @param humanAddress - Address the challenge binds the key to.
+ * @param guardian - Guardian the challenge commits to (ed25519-linked: the human).
+ * @param configIndex - Config index the challenge commits to (default 0).
  * @returns The hex signature (no 0x).
  */
-function signChallenge(secretKey: Uint8Array, humanAddress: string) {
+function signChallenge(
+  secretKey: Uint8Array,
+  humanAddress: string,
+  guardian?: string,
+  configIndex = 0,
+) {
   const challenge = computeEd25519ChallengeHash({
     humanAddress,
     chainId: BigInt(TESTNET.chainId),
     registryAddress: TESTNET.registryAddress,
     nonce: 0n,
+    guardian,
+    configIndex,
   });
   return hex(ed25519.sign(Buffer.from(challenge.slice(2), "hex"), secretKey));
 }
@@ -378,7 +388,7 @@ describe("POST /api/agent/register", () => {
         network: "testnet",
         humanAddress: HUMAN,
         ed25519Pubkey: pubkey,
-        ed25519Signature: signChallenge(secretKey, HUMAN),
+        ed25519Signature: signChallenge(secretKey, HUMAN, HUMAN),
       }),
     );
     expect(res.status).toBe(200);
@@ -397,7 +407,7 @@ describe("POST /api/agent/register", () => {
         network: "testnet",
         humanAddress: HUMAN,
         ed25519Pubkey: pubkey,
-        ed25519Signature: signChallenge(secretKey, AGENT),
+        ed25519Signature: signChallenge(secretKey, AGENT, HUMAN),
       }),
     );
     expect(res.status).toBe(400);
@@ -405,6 +415,106 @@ describe("POST /api/agent/register", () => {
       "Ed25519 signature verification failed",
     );
   });
+
+  it("rejects an ed25519-linked signature that does not cover the guardian", async () => {
+    const { secretKey, pubkey } = ed25519Keypair();
+    const { POST } = await load();
+    const res = await POST(
+      postRegister({
+        mode: "ed25519-linked",
+        network: "testnet",
+        humanAddress: HUMAN,
+        ed25519Pubkey: pubkey,
+        ed25519Signature: signChallenge(secretKey, HUMAN),
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect((await jsonBody(res)).error).toBe(
+      "Ed25519 signature verification failed",
+    );
+  });
+
+  it("requires the Ed25519 signature to cover the requested config index", async () => {
+    const { secretKey, pubkey } = ed25519Keypair();
+    const { deriveEd25519Address } = await import("@/lib/ed25519");
+    const agentAddress = deriveEd25519Address(pubkey);
+    const { POST } = await load();
+    const request = (ed25519Signature: string) =>
+      postRegister({
+        mode: "ed25519",
+        network: "testnet",
+        ed25519Pubkey: pubkey,
+        ed25519Signature,
+        disclosures: { minimumAge: 18 },
+      });
+
+    const mismatched = await POST(
+      request(signChallenge(secretKey, agentAddress, undefined, 0)),
+    );
+    expect(mismatched.status).toBe(400);
+
+    const matched = await POST(
+      request(signChallenge(secretKey, agentAddress, undefined, 1)),
+    );
+    expect(matched.status).toBe(200);
+    const body = await jsonBody<Record<string, any>>(matched);
+    expect(body.configIndex).toBe(1);
+    expect(body.qrData.userDefinedData).toMatch(/^E1/);
+  });
+
+  it.each([
+    ["linked", HUMAN, "K"],
+    ["wallet-free", undefined, "W"],
+  ])(
+    "signs the %s ECDSA challenge over the config index and action in userData",
+    async (mode, humanAddress, action) => {
+      const { computeRegistrationChallengeHash } =
+        await import("@/lib/registration-challenge");
+      const { POST } = await load();
+      const res = await POST(
+        postRegister({
+          mode,
+          network: "testnet",
+          humanAddress,
+          disclosures: { minimumAge: 21, ofac: true },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = await jsonBody<Record<string, any>>(res);
+      const data: string = body.qrData.userDefinedData;
+      expect(data.slice(0, 2)).toBe(`${action}5`);
+
+      // K: agent(40) r(64) s(64) v(2); W: agent(40) guardian(40) r s v.
+      const sigStart = action === "K" ? 42 : 82;
+      const agentAddress = ethers.getAddress("0x" + data.slice(2, 42));
+      expect(agentAddress).toBe(body.agentAddress);
+      if (action === "W") expect(data.slice(42, 82)).toBe("0".repeat(40));
+      const signature = {
+        r: "0x" + data.slice(sigStart, sigStart + 64),
+        s: "0x" + data.slice(sigStart + 64, sigStart + 128),
+        v: parseInt(data.slice(sigStart + 128, sigStart + 130), 16),
+      };
+      const recoverFor = (signedAction: "K" | "W") =>
+        ethers.recoverAddress(
+          ethers.hashMessage(
+            ethers.getBytes(
+              computeRegistrationChallengeHash({
+                humanAddress: humanAddress ?? agentAddress,
+                chainId: BigInt(TESTNET.chainId),
+                registryAddress: TESTNET.registryAddress,
+                nonce: 0n,
+                configIndex: 5,
+                action: signedAction,
+              }),
+            ),
+          ),
+          signature,
+        );
+      expect(recoverFor(action as "K" | "W")).toBe(agentAddress);
+      // The signature is bound to its own action only.
+      expect(recoverFor(action === "K" ? "W" : "K")).not.toBe(agentAddress);
+    },
+  );
 
   it("rejects small-order Ed25519 public keys with trivial signatures", async () => {
     const { POST } = await load();
@@ -433,7 +543,7 @@ describe("POST /api/agent/register", () => {
         network: "testnet",
         humanAddress: HUMAN,
         ed25519Pubkey: pubkey,
-        ed25519Signature: signChallenge(secretKey, HUMAN),
+        ed25519Signature: signChallenge(secretKey, HUMAN, HUMAN),
       }),
     );
     expect(res.status).toBe(502);

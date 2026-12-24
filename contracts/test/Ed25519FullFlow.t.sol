@@ -117,10 +117,23 @@ contract Ed25519FullFlowTest is Test {
         uint256[5] memory extKpub,
         address guardian
     ) internal pure returns (bytes memory) {
+        return _buildEd25519UserData(bytes1("0"), pubkey, sigR, sigS, extKpub, guardian);
+    }
+
+    /// @dev Same layout with an explicit config byte (ASCII '0'-'5' or raw 0x00-0x05)
+    function _buildEd25519UserData(
+        bytes1 configByte,
+        bytes32 pubkey,
+        uint256 sigR,
+        uint256 sigS,
+        uint256[5] memory extKpub,
+        address guardian
+    ) internal pure returns (bytes memory) {
         // Packed in chunks (same bytes): one 10-argument encodePacked overflows
         // the stack without via-IR.
         bytes memory head = abi.encodePacked(
-            "E0", // action 'E' + config index 0
+            "E", // action 'E'
+            configByte,
             _toHexString32(pubkey),
             _toHexStringUint256(sigR),
             _toHexStringUint256(sigS)
@@ -162,11 +175,14 @@ contract Ed25519FullFlowTest is Test {
         //    Note: the contract uses block.chainid and address(this) in the hash
         bytes32 challengeHash = keccak256(
             abi.encodePacked(
-                "self-agent-id:register-ed25519:",
+                "self-agent-id:register-ed25519:v2:",
                 human1,
                 block.chainid,
                 address(registry),
-                uint256(0) // nonce = 0 for first registration
+                uint256(0), // nonce = 0 for first registration
+                address(0), // guardian
+                uint8(0), // config index
+                uint8(0x45) // action 'E'
             )
         );
 
@@ -185,7 +201,8 @@ contract Ed25519FullFlowTest is Test {
 
         // For this test, we'll use a known challenge hash and signature from Ed25519E2E.
         // We need to make the contract reconstruct the SAME challenge hash.
-        // The contract computes: keccak256("self-agent-id:register-ed25519:", humanAddress, block.chainid, address(this), nonce)
+        // The contract computes: keccak256("self-agent-id:register-ed25519:v2:", humanAddress, block.chainid,
+        // address(this), nonce, guardian, uint8(configIndex), uint8('E'))
         // In our test, block.chainid = 31337, but address(registry) is dynamic.
 
         // Alternative: mock the Ed25519 verify call to return true, and test the registration logic.
@@ -207,11 +224,14 @@ contract Ed25519FullFlowTest is Test {
         // For now, let's compute what challenge the contract WILL produce:
         bytes32 expectedChallenge = keccak256(
             abi.encodePacked(
-                "self-agent-id:register-ed25519:",
+                "self-agent-id:register-ed25519:v2:",
                 human1,
                 block.chainid, // 31337 in forge
                 address(registry),
-                uint256(0) // nonce
+                uint256(0), // nonce
+                address(0), // guardian
+                uint8(0), // config index
+                uint8(0x45) // action 'E'
             )
         );
 
@@ -298,11 +318,14 @@ contract Ed25519FullFlowTest is Test {
         // Build proper challenge hash for THIS registry in THIS test
         bytes32 challengeHash = keccak256(
             abi.encodePacked(
-                "self-agent-id:register-ed25519:",
+                "self-agent-id:register-ed25519:v2:",
                 human1,
                 block.chainid,
                 address(registry),
-                uint256(0)
+                uint256(0),
+                address(0),
+                uint8(0),
+                uint8(0x45)
             )
         );
 
@@ -323,5 +346,103 @@ contract Ed25519FullFlowTest is Test {
         uint256 gasUsed = gasStart - gasleft();
         console.log("Ed25519 verify gas in full flow context:", gasUsed);
         // Should be ~990K (same as Ed25519Verifier.t.sol benchmark)
+    }
+
+    // ── Signed challenge: guardian and config index ──
+
+    // RFC 8032 vector 2 public key for SECRET_2
+    bytes32 constant PUBKEY_2 = bytes32(0x3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c);
+
+    /// @dev Signs the v2 Ed25519 challenge for human1 with SECRET_2 (SCL signer, verified by SCL Verify_LE)
+    ///      and builds userData carrying `configByte` and `dataGuardian`.
+    function _signedEd25519UserData(
+        bytes1 configByte,
+        address signedGuardian,
+        uint8 signedConfigIndex,
+        address dataGuardian
+    ) internal view returns (bytes memory) {
+        (uint256[5] memory extKpub, uint256[2] memory signer) = SCL_EIP6565_UTILS.SetKey(SECRET_2);
+        bytes32 challenge = keccak256(
+            abi.encodePacked(
+                "self-agent-id:register-ed25519:v2:",
+                human1,
+                block.chainid,
+                address(registry),
+                registry.ed25519Nonce(PUBKEY_2),
+                signedGuardian,
+                signedConfigIndex,
+                uint8(0x45) // action 'E'
+            )
+        );
+        (uint256 r, uint256 s) = SCL_EIP6565_UTILS.Sign(extKpub[4], signer, string(abi.encodePacked(challenge)));
+        return _buildEd25519UserData(configByte, PUBKEY_2, r, s, extKpub, dataGuardian);
+    }
+
+    function _submit(bytes memory userData) internal {
+        vm.prank(hubMock);
+        registry.onVerificationSuccess(_buildEncodedOutput(human1, nullifier1), userData);
+    }
+
+    function _submitExpectingInvalidSignature(bytes memory userData) internal {
+        bytes memory encodedOutput = _buildEncodedOutput(human1, nullifier1);
+        vm.prank(hubMock);
+        vm.expectRevert(SelfAgentRegistry.InvalidAgentSignature.selector);
+        registry.onVerificationSuccess(encodedOutput, userData);
+    }
+
+    function test_ed25519Registration_SignedGuardianAndConfigSucceeds() public {
+        address guardian = makeAddr("guardian");
+        _submit(_signedEd25519UserData("0", guardian, 0, guardian));
+
+        uint256 agentId = registry.getAgentId(PUBKEY_2);
+        assertTrue(agentId != 0, "agent should be registered");
+        assertEq(registry.ownerOf(agentId), Ed25519Verifier.deriveAddress(PUBKEY_2));
+        assertEq(registry.agentGuardian(agentId), guardian);
+        assertEq(registry.ed25519Nonce(PUBKEY_2), 1, "nonce should advance");
+    }
+
+    function test_ed25519Registration_WithoutGuardianSucceeds() public {
+        _submit(_signedEd25519UserData("0", address(0), 0, address(0)));
+
+        uint256 agentId = registry.getAgentId(PUBKEY_2);
+        assertTrue(agentId != 0, "agent should be registered");
+        assertEq(registry.agentGuardian(agentId), address(0));
+    }
+
+    function test_RevertWhen_Ed25519GuardianChangedAfterSigning() public {
+        _submitExpectingInvalidSignature(
+            _signedEd25519UserData("0", makeAddr("guardian"), 0, makeAddr("otherGuardian"))
+        );
+    }
+
+    function test_RevertWhen_Ed25519GuardianAddedAfterSigning() public {
+        _submitExpectingInvalidSignature(_signedEd25519UserData("0", address(0), 0, makeAddr("guardian")));
+    }
+
+    function test_RevertWhen_Ed25519GuardianRemovedAfterSigning() public {
+        _submitExpectingInvalidSignature(_signedEd25519UserData("0", makeAddr("guardian"), 0, address(0)));
+    }
+
+    function test_RevertWhen_Ed25519ConfigChangedAfterSigning() public {
+        _submitExpectingInvalidSignature(_signedEd25519UserData("3", address(0), 0, address(0)));
+    }
+
+    function test_ed25519Registration_AsciiConfigByteVerifies() public {
+        _submit(_signedEd25519UserData("2", address(0), 2, address(0)));
+        assertTrue(registry.getAgentId(PUBKEY_2) != 0, "ASCII config '2' should verify");
+    }
+
+    function test_ed25519Registration_RawConfigByteVerifies() public {
+        _submit(_signedEd25519UserData(bytes1(0x02), address(0), 2, address(0)));
+        assertTrue(registry.getAgentId(PUBKEY_2) != 0, "raw config 0x02 should verify");
+    }
+
+    function test_RevertWhen_Ed25519ChallengeUsesUnversionedFormat() public {
+        (uint256[5] memory extKpub, uint256[2] memory signer) = SCL_EIP6565_UTILS.SetKey(SECRET_2);
+        bytes32 unversioned = keccak256(
+            abi.encodePacked("self-agent-id:register-ed25519:", human1, block.chainid, address(registry), uint256(0))
+        );
+        (uint256 r, uint256 s) = SCL_EIP6565_UTILS.Sign(extKpub[4], signer, string(abi.encodePacked(unversioned)));
+        _submitExpectingInvalidSignature(_buildEd25519UserData(PUBKEY_2, r, s, extKpub, address(0)));
     }
 }
