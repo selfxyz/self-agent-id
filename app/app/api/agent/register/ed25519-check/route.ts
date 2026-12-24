@@ -29,8 +29,9 @@ import { checkRateLimit } from "@/lib/rate-limit";
 /**
  * Look the Ed25519 public key up in the registry.
  *
- * "registered" means the key has a human proof (isVerifiedAgent), regardless
- * of proof freshness.
+ * "registered" means the key has a human proof (getAgentId + hasHumanProof),
+ * regardless of proof freshness. isVerifiedAgent is not used because it also
+ * requires a fresh proof.
  *
  * @param req - Request with `pubkey` and `network` query params.
  * @returns 200 {registered: false} or {registered: true, agentId,
@@ -63,13 +64,12 @@ export async function GET(req: NextRequest) {
     const registry = typedRegistry(config.registryAddress, provider);
 
     const agentKey = "0x" + pubkey.toLowerCase();
-    const isVerified: boolean = await registry.isVerifiedAgent(agentKey);
+    const agentId: bigint = await registry.getAgentId(agentKey);
+    const registered = agentId > 0n && (await registry.hasHumanProof(agentId));
 
-    if (!isVerified) {
+    if (!registered) {
       return jsonResponse({ registered: false });
     }
-
-    const agentId: bigint = await registry.getAgentId(agentKey);
 
     return jsonResponse({
       registered: true,
