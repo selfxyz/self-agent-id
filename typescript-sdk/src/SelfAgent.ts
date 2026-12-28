@@ -12,7 +12,7 @@
 import { ethers } from "ethers";
 import { HEADERS, NETWORKS, DEFAULT_NETWORK } from "./constants";
 import type { NetworkName } from "./constants";
-import type { A2AAgentCard, AgentSkill } from "./agentCard";
+import type { A2AAgentCard, BuildAgentCardFields } from "./agentCard";
 import { buildAgentCard } from "./agentCard";
 import { computeSigningMessage, withAgentHeaders } from "./signing";
 import type {
@@ -229,17 +229,12 @@ export class SelfAgent {
    * sending a transaction; build the card with `buildAgentCard()` and submit
    * `updateAgentMetadata` from the owner wallet instead.
    *
-   * @param fields - Card name plus optional description, url and skills.
+   * @param fields - Card name plus optional ERC-8004 fields (including `services` such as `ENS`, `registrations`, `active`, `supportedTrust`) and A2A metadata.
    * @returns The transaction hash, after the transaction is mined.
    * @throws If the agent is unregistered, is not the NFT owner, has no proof
    *   provider, or the transaction fails.
    */
-  async setAgentCard(fields: {
-    name: string;
-    description?: string;
-    url?: string;
-    skills?: AgentSkill[];
-  }): Promise<string> {
+  async setAgentCard(fields: BuildAgentCardFields): Promise<string> {
     const agentId: bigint = await this.registry.getAgentId(this._agentKey);
     if (agentId === 0n) throw new Error("Agent not registered");
 

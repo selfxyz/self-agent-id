@@ -6,6 +6,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { ethers } from "ethers";
 import {
   getProviderLabel,
   getStrengthColor,
@@ -13,6 +14,7 @@ import {
   buildAgentCard,
   A2A_PROTOCOL_VERSION,
 } from "../agentCard";
+import { PROVIDER_ABI } from "../constants";
 import { isProofExpiringSoon, EXPIRY_WARNING_THRESHOLD_SECS } from "../types";
 import { SelfAgent } from "../SelfAgent";
 
@@ -440,6 +442,32 @@ describe("buildAgentCard", () => {
     assert.equal(card.services[0].name, "web");
     assert.equal(card.services[1].name, "MCP");
   });
+
+  it("preserves ENS service entries and optional ERC-8004 fields", async () => {
+    const registrations = [
+      {
+        agentId: 42,
+        agentRegistry: `eip155:42220:${REGISTRY_ADDRESS}`,
+      },
+    ];
+    const card = await buildAgentCard(
+      42,
+      createMockRegistry(),
+      createMockProvider(),
+      {
+        name: "EnsAgent",
+        services: [{ name: "ENS", endpoint: "test.asi" }],
+        active: true,
+        registrations,
+        supportedTrust: ["reputation"],
+      },
+    );
+
+    assert.deepEqual(card.services, [{ name: "ENS", endpoint: "test.asi" }]);
+    assert.equal(card.active, true);
+    assert.deepEqual(card.registrations, registrations);
+    assert.deepEqual(card.supportedTrust, ["reputation"]);
+  });
 });
 
 // ─── isProofExpiringSoon ─────────────────────────────────────────────────────
@@ -572,6 +600,94 @@ describe("SelfAgent.setAgentCard", () => {
       /must be sent by the agent NFT owner \(0x2222/,
     );
     assert.equal(wrote, false);
+  });
+
+  it("writes ENS services and optional ERC-8004 fields via updateAgentMetadata", async () => {
+    const agent = new SelfAgent({
+      privateKey:
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+      registryAddress: "0x0000000000000000000000000000000000000001",
+      rpcUrl: "http://localhost:8545",
+    });
+    const providerAddr = "0x4b036aFD959B457A208F676cf44Ea3ef73Ea3E3d";
+    const registryAddr = "0xaC3DF9ABf80d0F5c020C06B04Cced27763355944";
+    const providerIface = new ethers.Interface(PROVIDER_ABI);
+    const mockRunner = {
+      provider: {
+        getNetwork: async () => ({ chainId: 42220n }),
+      },
+      call: async (tx: { data?: string }) => {
+        if (
+          tx.data?.startsWith(
+            providerIface.getFunction("providerName")!.selector,
+          )
+        ) {
+          return providerIface.encodeFunctionResult("providerName", [
+            "Self Protocol",
+          ]);
+        }
+        if (
+          tx.data?.startsWith(
+            providerIface.getFunction("verificationStrength")!.selector,
+          )
+        ) {
+          return providerIface.encodeFunctionResult(
+            "verificationStrength",
+            [100],
+          );
+        }
+        throw new Error(`Unexpected call: ${tx.data}`);
+      },
+    };
+    let writtenAgentId: bigint | undefined;
+    let writtenMetadata = "";
+
+    (agent as unknown as { registry: unknown }).registry = {
+      getAgentId: async () => 7n,
+      ownerOf: async () => agent.address,
+      getProofProvider: async () => providerAddr,
+      hasHumanProof: async () => true,
+      getAgentCredentials: async () => {
+        throw new Error("No credentials");
+      },
+      getAddress: async () => registryAddr,
+      runner: mockRunner,
+      connect: () => ({
+        updateAgentMetadata: async (agentId: bigint, metadata: string) => {
+          writtenAgentId = agentId;
+          writtenMetadata = metadata;
+          return {
+            hash: "0xabc",
+            wait: async () => ({}),
+          };
+        },
+      }),
+    };
+
+    const registrations = [
+      {
+        agentId: 7,
+        agentRegistry: `eip155:42220:${registryAddr}`,
+      },
+    ];
+    const txHash = await agent.setAgentCard({
+      name: "EnsLinkedAgent",
+      services: [{ name: "ENS", endpoint: "test.asi" }],
+      active: true,
+      registrations,
+      supportedTrust: ["reputation"],
+    });
+
+    assert.equal(txHash, "0xabc");
+    assert.equal(writtenAgentId, 7n);
+    const parsed = JSON.parse(writtenMetadata);
+    assert.deepEqual(parsed.services, [{ name: "ENS", endpoint: "test.asi" }]);
+    assert.equal(parsed.active, true);
+    assert.deepEqual(parsed.registrations, registrations);
+    assert.deepEqual(parsed.supportedTrust, ["reputation"]);
+    assert.equal(parsed.selfProtocol.agentId, 7);
+    assert.equal(parsed.selfProtocol.chainId, 42220);
+    assert.equal(parsed.selfProtocol.providerName, "Self Protocol");
   });
 });
 
