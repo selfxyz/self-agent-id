@@ -67,6 +67,7 @@ export {
 } from "./agentCard";
 export type {
   A2AAgentCard,
+  BuildAgentCardFields,
   ERC8004AgentDocument,
   A2ACapabilities,
   A2AProvider,

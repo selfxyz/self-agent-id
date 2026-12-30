@@ -342,6 +342,32 @@ function withSkillIds(skills?: AgentSkill[]): AgentSkill[] | undefined {
 // ─── Build Card from On-Chain Data ───────────────────────────────────────────
 
 /**
+ * Caller-supplied display, service, and ERC-8004/A2A metadata fields accepted
+ * by {@link buildAgentCard} and {@link SelfAgent.setAgentCard}.
+ */
+export interface BuildAgentCardFields {
+  name: string;
+  description?: string;
+  image?: string;
+  url?: string;
+  services?: ERC8004Service[];
+  active?: boolean;
+  registrations?: ERC8004Registration[];
+  supportedTrust?: ERC8004AgentDocument["supportedTrust"];
+  skills?: AgentSkill[];
+  version?: string;
+  agentProvider?: A2AProvider;
+  capabilities?: A2ACapabilities;
+  securitySchemes?: SecuritySchemes;
+  security?: SecurityRequirement[];
+  supportedInterfaces?: AgentInterface[];
+  iconUrl?: string;
+  documentationUrl?: string;
+  signatures?: JWSSignature[];
+  extensions?: AgentExtension[];
+}
+
+/**
  * Build a complete ERC-8004 agent document by reading on-chain registry and provider data.
  *
  * Fetches the provider name, verification strength, and credential disclosures from
@@ -355,7 +381,7 @@ function withSkillIds(skills?: AgentSkill[]): AgentSkill[] | undefined {
  * @param agentId - On-chain agent ID.
  * @param registry - Typed SelfAgentRegistry contract.
  * @param provider - Typed IHumanProofProvider contract for the agent's proof provider.
- * @param userFields - Display and service fields supplied by the caller (`name` required).
+ * @param userFields - Display, service, and metadata fields supplied by the caller (`name` required).
  * @returns A fully populated {@link ERC8004AgentDocument}.
  * @throws If reading the provider name, strength, `hasHumanProof` or either
  *   contract address fails (credential and chain ID lookups fall back silently).
@@ -364,24 +390,7 @@ export async function buildAgentCard(
   agentId: number,
   registry: TypedRegistryContract,
   provider: TypedProviderContract,
-  userFields: {
-    name: string;
-    description?: string;
-    image?: string;
-    url?: string;
-    services?: ERC8004Service[];
-    skills?: AgentSkill[];
-    version?: string;
-    agentProvider?: A2AProvider;
-    capabilities?: A2ACapabilities;
-    securitySchemes?: SecuritySchemes;
-    security?: SecurityRequirement[];
-    supportedInterfaces?: AgentInterface[];
-    iconUrl?: string;
-    documentationUrl?: string;
-    signatures?: JWSSignature[];
-    extensions?: AgentExtension[];
-  },
+  userFields: BuildAgentCardFields,
 ): Promise<ERC8004AgentDocument> {
   const [
     providerName,
@@ -453,6 +462,9 @@ export async function buildAgentCard(
             },
           ]
         : []),
+    active: userFields.active,
+    registrations: userFields.registrations,
+    supportedTrust: userFields.supportedTrust,
     url: userFields.url,
     version: userFields.version,
     provider: userFields.agentProvider,
