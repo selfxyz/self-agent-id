@@ -52,6 +52,7 @@ export interface TypedRegistryContract extends ethers.BaseContract {
   agentNonces(agent: string): Promise<bigint>;
   getAgentsForNullifier(nullifier: bigint): Promise<bigint[]>;
   agentConfigId(agentId: bigint): Promise<string>; // bytes32
+  configIds(index: bigint): Promise<string>; // bytes32
 }
 
 /** Typed view of the IHumanProofProvider contract. */

@@ -53,6 +53,7 @@ function createMockRegistry(
     getAgentCredentials: (id: bigint) => Promise<any>;
     isProofFresh: (id: bigint) => Promise<boolean>;
     proofExpiresAt: (id: bigint) => Promise<bigint>;
+    agentConfigId: (id: bigint) => Promise<string>;
   }> = {},
 ) {
   return {
@@ -74,10 +75,13 @@ function createMockRegistry(
         gender: "M",
         expiryDate: "2030-01-01",
         olderThan: 30n,
-        ofac: [true, false, false],
+        ofac: [true, true, true],
       })),
     isProofFresh: overrides.isProofFresh ?? (async () => true),
     proofExpiresAt: overrides.proofExpiresAt ?? (async () => 0n),
+    // Config 4 (18+ with OFAC) by default.
+    agentConfigId: overrides.agentConfigId ?? (async () => "0xconfig4"),
+    configIds: async (index: bigint) => `0xconfig${index}`,
   };
 }
 
@@ -997,7 +1001,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 16n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );
@@ -1027,7 +1031,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 21n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );
@@ -1063,6 +1067,94 @@ describe("SelfAgentVerifier", () => {
       assert.match(result.error!, /OFAC/);
     });
 
+    // ── 16b. OFAC required: flag layouts per document type ─────────────
+
+    for (const [label, ofac, expected] of [
+      ["passport", [true, true, true], true],
+      ["EU ID card", [false, true, true], true],
+      ["Aadhaar", [false, true, true], true],
+      ["KYC document", [false, true, true], true],
+      ["document-number check only", [true, false, false], false],
+      ["name and year-of-birth check failed", [false, true, false], false],
+    ] as const) {
+      it(`OFAC required: ${expected ? "accepts" : "rejects"} ${label} flags`, async () => {
+        const verifier = createVerifierWithMock(
+          { requireOFACPassed: true, includeCredentials: true },
+          {
+            getAgentCredentials: async () => ({
+              issuingState: "US",
+              name: ["Test"],
+              idNumber: "",
+              nationality: "US",
+              dateOfBirth: "1990-01-01",
+              gender: "M",
+              expiryDate: "2030-01-01",
+              olderThan: 30n,
+              ofac: [...ofac],
+            }),
+          },
+        );
+
+        const result = await signAndVerify(verifier);
+
+        assert.equal(result.valid, expected);
+        assert.equal(result.ofacClear, expected);
+        if (!expected) assert.match(result.error!, /OFAC/);
+      });
+    }
+
+    it("OFAC required: rejects passing name checks from a config that does not enforce OFAC", async () => {
+      // A passport whose number is on the list stores the same flags as a
+      // clean ID card; only the config tells them apart.
+      const credentials = {
+        issuingState: "US",
+        name: ["Test"],
+        idNumber: "",
+        nationality: "US",
+        dateOfBirth: "1990-01-01",
+        gender: "M",
+        expiryDate: "2030-01-01",
+        olderThan: 30n,
+        ofac: [false, true, true],
+      };
+      const overrides = {
+        getAgentCredentials: async () => credentials,
+        agentConfigId: async () => "0xconfig0",
+      };
+
+      const required = await signAndVerify(
+        createVerifierWithMock({ requireOFACPassed: true }, overrides),
+      );
+      assert.equal(required.valid, false);
+      assert.match(required.error!, /did not pass OFAC/);
+
+      const informational = await signAndVerify(
+        createVerifierWithMock({ includeCredentials: true }, overrides),
+      );
+      assert.equal(informational.valid, true);
+      assert.equal(informational.ofacClear, false);
+    });
+
+    it("fails closed only when OFAC is required if the config cannot be read", async () => {
+      const overrides = {
+        agentConfigId: async () => {
+          throw new Error("network timeout");
+        },
+      };
+
+      const required = await signAndVerify(
+        createVerifierWithMock({ requireOFACPassed: true }, overrides),
+      );
+      assert.equal(required.valid, false);
+      assert.equal(required.error, "Agent OFAC screening status unavailable");
+
+      const informational = await signAndVerify(
+        createVerifierWithMock({ includeCredentials: true }, overrides),
+      );
+      assert.equal(informational.valid, true);
+      assert.equal(informational.ofacClear, undefined);
+    });
+
     // ── 17. Nationality not in allowed list ───────────────────────────
 
     it("rejects when nationality is not in the allowed list", async () => {
@@ -1078,7 +1170,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 30n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );
@@ -1104,7 +1196,7 @@ describe("SelfAgentVerifier", () => {
             gender: "M",
             expiryDate: "2030-01-01",
             olderThan: 30n,
-            ofac: [true, false, false],
+            ofac: [true, true, true],
           }),
         },
       );

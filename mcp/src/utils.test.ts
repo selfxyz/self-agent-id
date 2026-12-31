@@ -71,8 +71,11 @@ describe("credentials", () => {
 
   it("only calls a fresh proof verified", () => {
     expect(
-      formatCredentialsSummary({ olderThan: 21n, ofac: [true] }, true),
+      formatCredentialsSummary({ olderThan: 21n, ofacClear: true }, true),
     ).toBe("Verified human, 21+, OFAC clear");
+    // Raw flags alone never read as clear (e.g. from an older API).
+    const rawFlagsOnly = { ofac: [true, true, true] } as object;
+    expect(formatCredentialsSummary(rawFlagsOnly, true)).toBe("Verified human");
     expect(formatCredentialsSummary({ olderThan: 21n }, false)).toBe(
       "Not verified (no fresh human proof)",
     );

@@ -425,8 +425,16 @@ SelfAgentRegistry fullRegistry = SelfAgentRegistry(REGISTRY_ADDRESS);
 SelfAgentRegistry.AgentCredentials memory creds = fullRegistry.getAgentCredentials(agentId);
 require(creds.olderThan >= 18, "Must be 18+");
 
-// OFAC compliance check (ofac[0], as the SDK and MCP check)
-require(creds.ofac[0], "OFAC check failed");
+// OFAC compliance check, as the SDK and MCP do it: registered under a config that
+// enforces OFAC (3-5), and both name checks passed. The flags alone can hide a
+// passport-number match (ofac[0] is always false for non-passport documents)
+bytes32 id = fullRegistry.agentConfigId(agentId);
+require(
+    id != bytes32(0) &&
+        (id == fullRegistry.configIds(3) || id == fullRegistry.configIds(4) || id == fullRegistry.configIds(5)),
+    "OFAC not enforced at registration"
+);
+require(creds.ofac[1] && creds.ofac[2], "OFAC check failed");
 ```
 
 ### Combined Check (Recommended Pattern)

@@ -111,11 +111,13 @@ describe("in-process REST calls", () => {
       getAgentCredentials: {
         nationality: "UNAVAILABLE",
         olderThan: 18n,
-        ofac: [true, false, false],
+        ofac: [true, true, true],
       },
+      agentConfigId: "0xconfig4",
     })) {
       registry[name] = vi.fn().mockResolvedValue(value);
     }
+    registry.configIds = vi.fn(async (index: bigint) => `0xconfig${index}`);
     const out = textOf(
       await handleLookupAgent({ agent_id: 5 }, configFor("9.1.1.1")),
     );

@@ -31,8 +31,9 @@ export const REGISTRY_ABI = [
   // Nullifier → agent lookups
   "function getAgentsForNullifier(uint256 nullifier) view returns (uint256[])",
   "function getAgentsForNullifier(uint256 nullifier, uint256 offset, uint256 limit) view returns (uint256[])",
-  // Agent config identifier
+  // Verification configs: the agent's, and the registry's six (3-5 enforce OFAC)
   "function agentConfigId(uint256 agentId) view returns (bytes32)",
+  "function configIds(uint256 index) view returns (bytes32)",
   // Proof refresh event
   "event HumanProofRefreshed(uint256 indexed agentId, uint256 nullifier, uint256 newExpiresAt, bytes32 configId)",
   // Nullifier identification event (read-only passport scan)

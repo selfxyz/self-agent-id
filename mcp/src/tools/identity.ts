@@ -10,7 +10,8 @@
 
 import { ethers } from "ethers";
 import { SelfAgent } from "@selfxyz/agent-sdk";
-import { rpcUrlFor, type ServerConfig } from "../config.js";
+import { configReaderFor, rpcUrlFor, type ServerConfig } from "../config.js";
+import { isOfacClear } from "../ofac.js";
 import {
   apiErrorText,
   apiFetch,
@@ -131,6 +132,11 @@ export async function handleGetIdentity(
       agent.getCredentials(),
       agent.getVerificationStrength(),
     ]);
+    const ofacClear = await isOfacClear(
+      configReaderFor(config, network),
+      info.agentId,
+      credentials?.ofac as boolean[] | undefined,
+    );
     const verified = info.isVerified && info.isProofFresh;
 
     return toolSuccess({
@@ -146,7 +152,10 @@ export async function handleGetIdentity(
       nullifier: info.nullifier.toString(),
       agentCount: Number(info.agentCount),
       verificationStrength,
-      credentials_summary: formatCredentialsSummary(credentials, verified),
+      credentials_summary: formatCredentialsSummary(
+        credentials && { ...credentials, ofacClear },
+        verified,
+      ),
       network,
     });
   } catch (err) {

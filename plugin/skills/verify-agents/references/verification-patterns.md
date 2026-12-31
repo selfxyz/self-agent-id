@@ -62,7 +62,7 @@ app.get("/api/profile", (req, res) => {
     agentId: agent.agentId.toString(), // bigint
     nationality: agent.credentials?.nationality,
     olderThan: Number(agent.credentials?.olderThan ?? 0),
-    ofacClear: agent.credentials?.ofac[0], // the flag requireOFAC() checks
+    ofacClear: agent.ofacClear, // the rule requireOFAC() applies; not the raw ofac flags
     agentCount: agent.agentCount.toString(),
   });
 });
@@ -234,6 +234,8 @@ interface ISelfAgentRegistry is IERC8004ProofOfHuman {
     function getAgentId(bytes32 agentKey) external view returns (uint256);
     function getAgentCredentials(uint256 agentId) external view returns (AgentCredentials memory);
     function agentRegisteredAt(uint256 agentId) external view returns (uint256);
+    function agentConfigId(uint256 agentId) external view returns (bytes32);
+    function configIds(uint256 index) external view returns (bytes32);
 }
 
 interface IHumanProofProvider {
@@ -336,10 +338,18 @@ function requireAge(uint256 agentId, uint256 minAge) internal view {
     require(creds.olderThan >= minAge, "Age requirement not met");
 }
 
-// OFAC compliance check — ofac[0], the flag the SDK's requireOFAC() checks
+// OFAC compliance check — the rule the SDK's requireOFAC() applies: registered under a config
+// that enforces OFAC (3-5), and both name checks passed. The flags alone are not enough: a
+// passport whose number is on the list can store the same [false, true, true] as a clean ID card.
 function requireOFAC(uint256 agentId) internal view {
+    bytes32 id = fullRegistry.agentConfigId(agentId);
+    require(
+        id != bytes32(0) &&
+            (id == fullRegistry.configIds(3) || id == fullRegistry.configIds(4) || id == fullRegistry.configIds(5)),
+        "OFAC not enforced at registration"
+    );
     ISelfAgentRegistry.AgentCredentials memory creds = fullRegistry.getAgentCredentials(agentId);
-    require(creds.ofac[0], "OFAC screening not passed");
+    require(creds.ofac[1] && creds.ofac[2], "OFAC screening not passed");
 }
 
 // Nationality-based access (use with care — may have legal implications)
@@ -373,6 +383,15 @@ contract MyAgentGatedService {
     error AgeRequirementNotMet(uint256 agentAge, uint256 required);
     error OFACCheckFailed();
 
+    /// @dev Same rule as the SDK: registered under a config that enforces OFAC (3-5), and both
+    ///      name checks passed. The flags alone can hide a passport-number match.
+    function _ofacClear(uint256 agentId, bool[3] memory ofac) internal view returns (bool) {
+        bytes32 id = registry.agentConfigId(agentId);
+        bool enforced = id != bytes32(0)
+            && (id == registry.configIds(3) || id == registry.configIds(4) || id == registry.configIds(5));
+        return enforced && ofac[1] && ofac[2];
+    }
+
     modifier onlyVerifiedAgent(uint256 agentId) {
         // 1. Check human proof exists and has not expired
         if (!registry.hasHumanProof(agentId)) revert NotVerifiedAgent();
@@ -385,7 +404,7 @@ contract MyAgentGatedService {
         ISelfAgentRegistry.AgentCredentials memory creds = registry.getAgentCredentials(agentId);
         if (creds.olderThan < minAge) revert AgeRequirementNotMet(creds.olderThan, minAge);
         if (requireOFACCheck) {
-            if (!creds.ofac[0]) revert OFACCheckFailed(); // same flag as the SDK
+            if (!_ofacClear(agentId, creds.ofac)) revert OFACCheckFailed();
         }
 
         _;
@@ -639,7 +658,7 @@ A summary of all checks to consider when building a verification integration. No
 | 5   | Provider strength meets minimum | Optional                 | `IHumanProofProvider(provider).verificationStrength() >= N` |
 | 6   | Registration block age          | Optional                 | `block.number - agentRegisteredAt(agentId) <= N`            |
 | 7   | Age credential meets minimum    | Optional                 | `credentials.olderThan >= N`                                |
-| 8   | OFAC screening passed           | Optional                 | `credentials.ofac[0]` (what the SDK and MCP check)          |
+| 8   | OFAC screening passed           | Optional                 | OFAC config (3-5) and `ofac[1] && ofac[2]`                  |
 | 9   | Sybil limit not exceeded        | Optional                 | `getAgentCountForHuman(nullifier) <= N`                     |
 | 10  | Rate limit not exceeded         | Optional                 | Per-agent or per-nullifier rate tracking                    |
 

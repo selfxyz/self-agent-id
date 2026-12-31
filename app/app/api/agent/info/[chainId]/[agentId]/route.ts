@@ -61,7 +61,11 @@ export async function GET(
     return jsonResponse({
       ...state,
       ...strength,
-      credentials: publicCredentials(credentials),
+      credentials: await publicCredentials(
+        registry,
+        target.agentId,
+        credentials,
+      ),
       network: networkForChainId(target.chainId),
     });
   } catch (err) {

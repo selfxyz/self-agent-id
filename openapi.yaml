@@ -544,8 +544,14 @@ components:
                   type: integer
                 ofac:
                   type: array
+                  description: Raw hub flags; use ofacClear for the verdict
                   items:
                     type: boolean
+                ofacClear:
+                  type: boolean
+                  description: >
+                    Passed an OFAC screening that the agent's verification
+                    config enforced
                 dateOfBirth:
                   type: ["string", "null"]
                 gender:
@@ -640,8 +646,14 @@ components:
                   type: integer
                 ofac:
                   type: array
+                  description: Raw hub flags; use ofacClear for the verdict
                   items:
                     type: boolean
+                ofacClear:
+                  type: boolean
+                  description: >
+                    Passed an OFAC screening that the agent's verification
+                    config enforced
             network:
               $ref: "#/components/schemas/Network"
 
@@ -1654,6 +1666,7 @@ paths:
                   nationality: null
                   olderThan: 0
                   ofac: [false, false, false]
+                  ofacClear: false
                 network: testnet
         "400":
           $ref: "#/components/responses/BadRequest"

@@ -56,7 +56,8 @@ export function toolSuccess(data: Record<string, unknown>) {
 interface Credentials {
   nationality?: string;
   olderThan?: bigint | number;
-  ofac?: boolean[];
+  /** Passed an enforced OFAC screening (see isOfacClear), not the raw flags. */
+  ofacClear?: boolean;
 }
 
 /**
@@ -76,7 +77,7 @@ export function formatCredentialsSummary(
   const parts: string[] = ["Verified human"];
   const age = Number(credentials.olderThan ?? 0);
   if (age > 0) parts.push(`${age}+`);
-  if (credentials.ofac?.[0] === true) parts.push("OFAC clear");
+  if (credentials.ofacClear === true) parts.push("OFAC clear");
   const nationality = disclosed(credentials.nationality);
   if (nationality) parts.push(`nationality: ${nationality}`);
   return parts.join(", ");

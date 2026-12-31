@@ -21,6 +21,7 @@ import { INVALID_AGENT_ADDRESS_ERROR, toolError, toolSuccess } from "../utils";
 import { disclosed } from "@/lib/agent-read";
 import { typedRegistry } from "@/lib/contract-types";
 import { parseAddress } from "@/lib/agent-api-helpers";
+import { isOfacClear } from "@/lib/ofac";
 
 /** Verification policy shared by self_verify_agent and self_verify_request. */
 export interface VerifyPolicyArgs {
@@ -125,12 +126,15 @@ export async function handleVerifyAgent(
       registry.agentRegisteredAt(agentId),
       registry.getAgentCredentials(agentId),
     ]);
-    const agentCount = await registry.getAgentCountForHuman(nullifier);
+    const [agentCount, ofacClear] = await Promise.all([
+      registry.getAgentCountForHuman(nullifier),
+      isOfacClear(registry, agentId, rawCredentials.ofac),
+    ]);
 
     const credentials = {
       nationality: disclosed(rawCredentials.nationality),
       older_than: Number(rawCredentials.olderThan),
-      ofac_clear: rawCredentials.ofac?.[0] === true,
+      ofac_clear: ofacClear,
     };
     const isSelfProvider =
       proofProvider.toLowerCase() === selfProvider.toLowerCase();
@@ -229,7 +233,10 @@ function getVerifier(
     requireSelfProvider: policy.require_self_provider,
     maxAgentsPerHuman: policy.max_agents_per_human,
     minimumAge: policy.require_age > 0 ? policy.require_age : undefined,
-    requireOFACPassed: policy.require_ofac,
+    // OFAC is checked in handleVerifyRequest with isOfacClear: the published
+    // SDK's (<= 0.4.0) requireOFACPassed reads only ofac[0] (passport number),
+    // which the hub never sets for ID card, Aadhaar or KYC documents.
+    requireOFACPassed: false,
   });
   if (verifierCache.size >= 64) verifierCache.clear();
   verifierCache.set(key, verifier);
@@ -397,6 +404,17 @@ export async function handleVerifyRequest(
     if (!result.valid) {
       return invalid(result.error || "Verification failed", recovered);
     }
+    const ofacClear = await isOfacClear(
+      typedRegistry(
+        NETWORKS[policy.network].registryAddress,
+        new ethers.JsonRpcProvider(rpcUrlFor(config, policy.network)),
+      ),
+      result.agentId,
+      result.credentials?.ofac,
+    );
+    if (policy.require_ofac && !ofacClear) {
+      return invalid("Agent's human did not pass OFAC screening", recovered);
+    }
 
     // Only requests from verified agents are recorded, so filling the cache
     // requires real registered agents; this check-and-set is synchronous.
@@ -414,7 +432,7 @@ export async function handleVerifyRequest(
         ? {
             nationality: disclosed(result.credentials.nationality),
             older_than: Number(result.credentials.olderThan),
-            ofac_clear: result.credentials.ofac?.[0] === true,
+            ofac_clear: ofacClear,
           }
         : undefined,
       network: policy.network,

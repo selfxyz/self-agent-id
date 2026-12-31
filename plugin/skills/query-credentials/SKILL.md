@@ -43,7 +43,7 @@ proofExpiresAt       — ISO-8601 string
 proofProvider        — Address of the proof provider that verified the agent
 registeredAtBlock    — Block number at which registration occurred
 verificationStrength — 0-100, with strengthLabel (e.g. "passport")
-credentials          — { nationality (alpha-3 or null), olderThan, ofac: [bool, bool, bool] }
+credentials          — { nationality (alpha-3 or null), olderThan, ofac: [bool, bool, bool], ofacClear }
 network
 credentialsSummary   — e.g. "Verified human, 18+, OFAC clear, nationality: USA"
 ```
