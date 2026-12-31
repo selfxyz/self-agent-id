@@ -33,14 +33,22 @@ const TESTNET = NETWORKS["celo-sepolia"];
  * Compute the expected testnet challenge hash for a human address (nonce 1).
  *
  * @param humanAddress - Address the challenge binds the Ed25519 key to.
+ * @param guardian - Guardian the challenge commits to (none by default).
+ * @param configIndex - Config index the challenge commits to (default 0).
  * @returns The 0x-prefixed challenge hash.
  */
-function challengeFor(humanAddress: string) {
+function challengeFor(
+  humanAddress: string,
+  guardian?: string,
+  configIndex = 0,
+) {
   return computeEd25519ChallengeHash({
     humanAddress,
     chainId: BigInt(TESTNET.chainId),
     registryAddress: TESTNET.registryAddress,
     nonce: 1n,
+    guardian,
+    configIndex,
   });
 }
 
@@ -80,17 +88,61 @@ describe("POST /api/agent/register/ed25519-challenge", () => {
     expect(await jsonBody(res)).toEqual({
       challengeHash: challengeFor(deriveEd25519Address(VALID_PUBKEY)),
       nonce: "1",
+      configIndex: 0,
     });
   });
 
-  it("uses a provided humanAddress, normalised to checksum", async () => {
+  it("uses a provided humanAddress, normalised to checksum, as the ed25519-linked guardian", async () => {
     const res = await post({
       pubkey: VALID_PUBKEY,
       network: "testnet",
       humanAddress: HUMAN.toLowerCase(),
     });
     expect(res.status).toBe(200);
+    expect((await jsonBody(res)).challengeHash).toBe(
+      challengeFor(HUMAN, HUMAN),
+    );
+  });
+
+  it("commits to no guardian when mode is ed25519, even with a humanAddress", async () => {
+    const res = await post({
+      pubkey: VALID_PUBKEY,
+      network: "testnet",
+      humanAddress: HUMAN,
+      mode: "ed25519",
+    });
+    expect(res.status).toBe(200);
     expect((await jsonBody(res)).challengeHash).toBe(challengeFor(HUMAN));
+  });
+
+  it("commits to the config index selected by disclosures", async () => {
+    const res = await post({
+      pubkey: VALID_PUBKEY,
+      network: "testnet",
+      humanAddress: HUMAN,
+      mode: "ed25519-linked",
+      disclosures: { minimumAge: 21, ofac: true, nationality: true },
+    });
+    expect(res.status).toBe(200);
+    expect(await jsonBody(res)).toEqual({
+      challengeHash: challengeFor(HUMAN, HUMAN, 5),
+      nonce: "1",
+      configIndex: 5,
+    });
+  });
+
+  it.each([
+    [{ mode: "linked" }, /mode/],
+    [{ mode: "ed25519-linked" }, /humanAddress is required/],
+    [{ disclosures: { minimumAge: 30 } }, /minimumAge/],
+  ])("rejects invalid mode / disclosures %j", async (extra, error) => {
+    const res = await post({
+      pubkey: VALID_PUBKEY,
+      network: "testnet",
+      ...extra,
+    });
+    expect(res.status).toBe(400);
+    expect((await jsonBody(res)).error).toMatch(error);
   });
 
   it.each([
@@ -141,6 +193,37 @@ describe("POST /api/agent/register/ed25519-challenge", () => {
     const res = await post({ pubkey: VALID_PUBKEY, network: "testnet" });
     expect(res.status).toBe(502);
     expect(await jsonBody(res)).toEqual({ error: "RPC error" });
+  });
+});
+
+describe("computeEd25519ChallengeHash (lib/ed25519)", () => {
+  it("matches the vector pinned in contracts/test/Ed25519E2E.t.sol", () => {
+    expect(
+      computeEd25519ChallengeHash({
+        humanAddress: "0x0000000000000000000000000000000000000000",
+        chainId: 31337n,
+        registryAddress: "0x1111111111111111111111111111111111111111",
+        nonce: 0n,
+        guardian: "0x2222222222222222222222222222222222222222",
+        configIndex: 3,
+      }),
+    ).toBe(
+      "0xdb988d6688a24e494b2ae2e1054351a2fbeb647305a585bc1018619fefb42d46",
+    );
+  });
+
+  it("rejects out-of-range config indexes", () => {
+    for (const configIndex of [-1, 6, 1.5]) {
+      expect(() =>
+        computeEd25519ChallengeHash({
+          humanAddress: HUMAN,
+          chainId: 1n,
+          registryAddress: HUMAN,
+          nonce: 0n,
+          configIndex,
+        }),
+      ).toThrow(/Invalid config index/);
+    }
   });
 });
 

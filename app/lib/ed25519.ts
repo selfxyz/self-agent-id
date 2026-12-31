@@ -196,31 +196,57 @@ function hexToBytes(hex: string): Uint8Array {
 /**
  * Compute the registration challenge hash an Ed25519 agent signs.
  *
- * Must match the registry's _verifyEd25519Signature message format.
+ * Must match the registry's _verifyEd25519Signature message format:
+ * keccak256(abi.encodePacked("self-agent-id:register-ed25519:v2:", human,
+ * chainId, registry, nonce, guardian, uint8(configIndex), uint8("E"))). The
+ * guardian and config index are signed, so they must equal what
+ * buildEd25519UserData encodes. The trailing "E" action byte gives both
+ * registration challenges (ECDSA and Ed25519) the same field layout.
  *
  * @param params.humanAddress - Human identifier: the human's wallet
  *   (ed25519-linked) or the key's derived address (ed25519).
  * @param params.chainId - Chain ID of the registry.
  * @param params.registryAddress - Registry address.
  * @param params.nonce - The pubkey's current ed25519Nonce on the registry.
+ * @param params.guardian - Guardian address placed in userData (0x-prefixed);
+ *   omit for none (zero address).
+ * @param params.configIndex - Verification config index (0-5) placed in userData.
  * @returns 0x-prefixed keccak256 hash.
- * @throws If an address is malformed.
+ * @throws If an address is malformed or the config index is out of range.
  */
 export function computeEd25519ChallengeHash(params: {
   humanAddress: string;
   chainId: bigint;
   registryAddress: string;
   nonce: bigint;
+  guardian?: string;
+  configIndex: number;
 }): string {
+  const { configIndex } = params;
+  if (!Number.isInteger(configIndex) || configIndex < 0 || configIndex > 5) {
+    throw new Error(`Invalid config index: ${configIndex}. Expected 0..5.`);
+  }
   return ethers.keccak256(
     ethers.solidityPacked(
-      ["string", "address", "uint256", "address", "uint256"],
       [
-        "self-agent-id:register-ed25519:",
+        "string",
+        "address",
+        "uint256",
+        "address",
+        "uint256",
+        "address",
+        "uint8",
+        "uint8",
+      ],
+      [
+        "self-agent-id:register-ed25519:v2:",
         params.humanAddress,
         params.chainId,
         params.registryAddress,
         params.nonce,
+        params.guardian ?? ethers.ZeroAddress,
+        configIndex,
+        0x45, // "E": the userData action byte for Ed25519 registration
       ],
     ),
   );

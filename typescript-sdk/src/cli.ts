@@ -22,6 +22,7 @@ import {
   buildAdvancedRegisterUserDataAscii,
   buildAdvancedDeregisterUserDataAscii,
   buildWalletFreeRegisterUserDataAscii,
+  getRegistrationConfigIndex,
   type RegistrationDisclosures,
   type RegistrationMode,
   type RegistrationSignatureParts,
@@ -668,6 +669,9 @@ async function commandInit(
         chainId: network.chainId,
         registryAddress: network.registryAddress,
         nonce: 0,
+        // Must match the config digit and action of the userData built below
+        configIndex: getRegistrationConfigIndex(disclosures),
+        action: "K",
       });
 
       challengeHash = signed.messageHash;
@@ -689,6 +693,9 @@ async function commandInit(
         chainId: network.chainId,
         registryAddress: network.registryAddress,
         nonce: 0,
+        // Must match the config digit and action of the userData built below
+        configIndex: getRegistrationConfigIndex(disclosures),
+        action: "W",
       });
 
       challengeHash = signed.messageHash;

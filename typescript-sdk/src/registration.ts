@@ -50,6 +50,24 @@ export interface RegistrationChallengeInput {
   registryAddress: string;
   /** The agent's current nonce from `agentNonces(agent)`; 0 for a first registration */
   nonce: number | bigint | string;
+  /**
+   * Verification config index (0..5) placed in userData. It is part of the
+   * signed challenge, so it must equal the index the userData encodes
+   * (see {@link getRegistrationConfigIndex}).
+   */
+  configIndex: number;
+  /**
+   * Guardian address placed in wallet-free userData; omit (zero address) for
+   * advanced/linked registrations and wallet-free registrations without a guardian.
+   */
+  guardianAddress?: string;
+  /**
+   * userData action the signature is for: "K" (advanced/linked, see
+   * buildAdvancedRegisterUserData*) or "W" (wallet-free, see
+   * buildWalletFreeRegisterUserData*). It is part of the signed challenge, so a
+   * signature for one action does not verify for the other.
+   */
+  action: "K" | "W";
 }
 
 /** The r, s, v components of an ECDSA signature. */
@@ -246,28 +264,59 @@ export function getRegistrationConfigIndex(
   return toConfigIndex(disclosures);
 }
 
+/** Domain tag of the ECDSA registration challenge (versioned with its preimage layout). */
+const REGISTRATION_CHALLENGE_DOMAIN = "self-agent-id:register:v2:";
+
 /**
  * Compute the keccak256 challenge hash that an agent must sign to prove
  * ownership of its private key during advanced/wallet-free registration.
  *
- * The hash is `keccak256(abi.encodePacked("self-agent-id:register:", human, chainId, registry, nonce))`.
+ * The hash is
+ * `keccak256(abi.encodePacked("self-agent-id:register:v2:", human, chainId, registry, nonce, guardian, uint8(configIndex), uint8(action)))`,
+ * where `action` is the ASCII code of "K" or "W". The guardian, config index
+ * and action must match the userData the signature is placed in.
  *
- * @param input - Human address, chain ID, registry address, and agent nonce.
+ * @param input - Human address, chain ID, registry address, agent nonce, config index, action and optional guardian.
  * @returns The 32-byte keccak256 hash as a hex string.
- * @throws If either address is invalid.
+ * @throws If an address or the config index is invalid.
  */
 export function computeRegistrationChallengeHash(
   input: RegistrationChallengeInput,
 ): string {
   const human = normalizeAddress(input.humanIdentifier);
   const registry = normalizeAddress(input.registryAddress);
+  const guardian = input.guardianAddress
+    ? normalizeAddress(input.guardianAddress)
+    : ethers.ZeroAddress;
   const chainId = BigInt(input.chainId);
   const nonce = BigInt(input.nonce);
+  assertConfigIndex(input.configIndex);
+  if (input.action !== "K" && input.action !== "W") {
+    throw new Error(`Invalid registration action: ${String(input.action)}`);
+  }
 
   return ethers.keccak256(
     ethers.solidityPacked(
-      ["string", "address", "uint256", "address", "uint256"],
-      ["self-agent-id:register:", human, chainId, registry, nonce],
+      [
+        "string",
+        "address",
+        "uint256",
+        "address",
+        "uint256",
+        "address",
+        "uint8",
+        "uint8",
+      ],
+      [
+        REGISTRATION_CHALLENGE_DOMAIN,
+        human,
+        chainId,
+        registry,
+        nonce,
+        guardian,
+        input.configIndex,
+        input.action.charCodeAt(0),
+      ],
     ),
   );
 }
@@ -276,7 +325,7 @@ export function computeRegistrationChallengeHash(
  * Sign the registration challenge hash (EIP-191 personal sign) with the agent's private key.
  *
  * @param agentPrivateKey - Hex-encoded private key of the agent wallet.
- * @param input - Human address, chain ID, registry address and agent nonce.
+ * @param input - Human address, chain ID, registry address, agent nonce, config index, action and optional guardian.
  * @returns The signed challenge: message hash, full signature, r/s/v parts and agent address.
  * @throws If the private key or an address is invalid.
  */
