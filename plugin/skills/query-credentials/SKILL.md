@@ -219,12 +219,12 @@ Interact with agent cards using:
 
 ## Reputation and Validation Contracts
 
-| Contract                 | Deployed | Query                                                                                                            |
-| ------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------- |
-| `SelfReputationRegistry` | Yes      | `getSummary(agentId, clients, tag1, tag2)`, `readFeedback(…)` — ERC-8004 feedback entries                        |
-| `SelfValidationRegistry` | Yes      | `getLatestFreshness(agentId)` → `(fresh, lastUpdated)`; `getSummary(agentId, validators, tag)`                   |
-| `SelfReputationSignal`   | No       | `getReputationScore` / `getReputation` / `getReputationBatch` — wraps provider strength                          |
-| `SelfFreshnessChecker`   | No       | `isValidAgent` / `validateAgent` / `validateBatch` — registered within 6,307,200 blocks (≈73 days at ~1 s/block) |
+| Contract                 | Deployed | Query                                                                                          |
+| ------------------------ | -------- | ---------------------------------------------------------------------------------------------- |
+| `SelfReputationRegistry` | Yes      | `getSummary(agentId, clients, tag1, tag2)`, `readFeedback(…)` — ERC-8004 feedback entries      |
+| `SelfValidationRegistry` | Yes      | `getLatestFreshness(agentId)` → `(fresh, lastUpdated)`; `getSummary(agentId, validators, tag)` |
+| `SelfReputationSignal`   | No       | `getReputationScore` / `getReputation` / `getReputationBatch` — wraps provider strength        |
+| `SelfFreshnessChecker`   | No       | `isValidAgent` / `validateAgent` / `validateBatch` — `hasHumanProof && isProofFresh`           |
 
 Addresses and signatures: [contracts.md](../self-agent-id-overview/references/contracts.md). For expiry, use `isProofFresh` (or `isVerified` from the API), not block age.
 

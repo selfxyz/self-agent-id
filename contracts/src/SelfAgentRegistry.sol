@@ -646,12 +646,15 @@ contract SelfAgentRegistry is
     // Agent-Specific View Functions
     // ====================================================
 
-    /// @notice Check if an agent key is currently verified and active
+    /// @notice Check if an agent key is currently verified, active and its human proof has not expired
+    /// @dev Same condition as isProofFresh: requires an active proof and block.timestamp < proofExpiresAt.
+    ///      Returns false once the proof expires (including document expiry); a refresh restores it.
+    ///      Use hasHumanProof(agentId) to check proof existence regardless of expiry.
     function isVerifiedAgent(bytes32 agentKey) external view returns (bool) {
         SelfAgentRegistryStorage storage $ = _getSelfAgentRegistryStorage();
         uint256 agentId = $.agentKeyToAgentId[agentKey];
         if (agentId == 0) return false;
-        return $.agentHasHumanProof[agentId];
+        return $.agentHasHumanProof[agentId] && block.timestamp < $.proofExpiresAt[agentId];
     }
 
     /// @notice Get the agent ID for a given agent key
@@ -1002,6 +1005,7 @@ contract SelfAgentRegistry is
 
         delete $.agentNullifier[agentId];
         delete $.agentProofProvider[agentId];
+        delete $.agentRegisteredAt[agentId];
         delete $.agentGuardian[agentId];
         delete $.agentMetadata[agentId];
         delete $.agentCredentials[agentId];

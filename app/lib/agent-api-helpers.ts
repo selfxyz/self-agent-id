@@ -282,10 +282,12 @@ export async function checkAgentOnChain(
   const agentKey = isRawAgentKey
     ? agentAddress
     : ethers.zeroPadValue(agentAddress, 32);
-  // isVerifiedAgent only checks the human-proof flag, not its expiry.
-  const hasHumanProof: boolean = await registry.isVerifiedAgent(agentKey);
-  const agentId = hasHumanProof ? await registry.getAgentId(agentKey) : 0n;
-  return { hasHumanProof, agentId };
+  // Existence check independent of proof expiry: isVerifiedAgent also requires
+  // a fresh proof, which would hide registered agents whose proof has expired
+  // (e.g. blocking their deregistration).
+  const id: bigint = await registry.getAgentId(agentKey);
+  const hasHumanProof = id > 0n && (await registry.hasHumanProof(id));
+  return { hasHumanProof, agentId: hasHumanProof ? id : 0n };
 }
 
 // ── Human-readable instructions ──────────────────────────────────────────────

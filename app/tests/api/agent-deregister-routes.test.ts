@@ -18,7 +18,6 @@ const ED25519_KEY = "0x" + "9f".repeat(32);
 const mockCheckRateLimit = vi.fn();
 const mockRenderQrBase64 = vi.fn(async (_text: string) => "PNG64");
 const registry = {
-  isVerifiedAgent: vi.fn(),
   getAgentId: vi.fn(),
   agentIdToAgentKey: vi.fn(),
   ownerOf: vi.fn(),
@@ -91,7 +90,6 @@ beforeEach(() => {
     remaining: 9,
     retryAfterMs: 0,
   });
-  registry.isVerifiedAgent.mockResolvedValue(true);
   registry.getAgentId.mockResolvedValue(21n);
   registry.agentIdToAgentKey.mockResolvedValue(ADDRESS_KEY);
   registry.ownerOf.mockResolvedValue(AGENT);
@@ -159,11 +157,19 @@ describe("POST /api/agent/deregister", () => {
   });
 
   it("returns 404 Agent not found when the address has no agent", async () => {
-    registry.isVerifiedAgent.mockResolvedValue(false);
+    registry.getAgentId.mockResolvedValue(0n);
     const { POST } = await load<InitRoute>("@/app/api/agent/deregister/route");
     const res = await POST(post({ network: "testnet", agentAddress: AGENT }));
     expect(res.status).toBe(404);
     expect(await jsonBody(res)).toEqual({ error: "Agent not found" });
+  });
+
+  it("returns 404 Agent not found when the agent id has no human proof", async () => {
+    registry.hasHumanProof.mockResolvedValue(false);
+    const { POST } = await load<InitRoute>("@/app/api/agent/deregister/route");
+    const res = await POST(post({ network: "testnet", agentAddress: AGENT }));
+    expect(res.status).toBe(404);
+    expect(registry.hasHumanProof).toHaveBeenCalledWith(21n);
   });
 
   it("creates a D-action session when the agent owns its NFT", async () => {
@@ -285,7 +291,7 @@ describe("POST /api/agent/deregister", () => {
   });
 
   it("returns a generic 502 when RPC fails", async () => {
-    registry.isVerifiedAgent.mockRejectedValue(
+    registry.getAgentId.mockRejectedValue(
       new Error("could not detect network https://secret-rpc"),
     );
     const { POST } = await load<InitRoute>("@/app/api/agent/deregister/route");

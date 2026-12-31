@@ -35,8 +35,8 @@ const BASE = "https://api.test";
 const mockCheckRateLimit = vi.fn();
 const registry = {
   ed25519Nonce: vi.fn(),
-  isVerifiedAgent: vi.fn(),
   getAgentId: vi.fn(),
+  hasHumanProof: vi.fn(),
   getAgentCredentials: vi.fn(),
 };
 
@@ -156,8 +156,8 @@ beforeEach(() => {
     retryAfterMs: 1000,
   });
   registry.ed25519Nonce.mockResolvedValue(0n);
-  registry.isVerifiedAgent.mockResolvedValue(false);
   registry.getAgentId.mockResolvedValue(0n);
+  registry.hasHumanProof.mockResolvedValue(true);
   registry.getAgentCredentials.mockResolvedValue({
     nationality: "FR",
     issuingState: "FR",
@@ -514,7 +514,7 @@ describe("GET /api/agent/register/status", () => {
     const res = await get(bearer(sessionToken()));
     expect(res.status).toBe(200);
     expect((await jsonBody(res)).stage).toBe("qr-ready");
-    expect(registry.isVerifiedAgent).toHaveBeenCalledWith(
+    expect(registry.getAgentId).toHaveBeenCalledWith(
       "0x000000000000000000000000" + AGENT.slice(2).toLowerCase(),
     );
   });
@@ -523,7 +523,6 @@ describe("GET /api/agent/register/status", () => {
     "completes %s using the raw pubkey as agentKey",
     async (mode) => {
       const { pubkey } = ed25519Keypair();
-      registry.isVerifiedAgent.mockResolvedValue(true);
       registry.getAgentId.mockResolvedValue(9n);
       const res = await get(
         bearer(
@@ -537,12 +536,11 @@ describe("GET /api/agent/register/status", () => {
       const body = await jsonBody(res);
       expect(body.stage).toBe("completed");
       expect(body.agentId).toBe(9);
-      expect(registry.isVerifiedAgent).toHaveBeenCalledWith("0x" + pubkey);
+      expect(registry.getAgentId).toHaveBeenCalledWith("0x" + pubkey);
     },
   );
 
   it("extends expiry to a full export window on first completion", async () => {
-    registry.isVerifiedAgent.mockResolvedValue(true);
     registry.getAgentId.mockResolvedValue(5n);
     const res = await get(bearer(sessionToken({ expiresAt: future(5_000) })));
     const body = await jsonBody<Record<string, any>>(res);
@@ -552,22 +550,21 @@ describe("GET /api/agent/register/status", () => {
     expect(rotated).toMatchObject({ stage: "completed", agentId: 5 });
 
     // Completed tokens keep answering from the token, without RPC.
-    registry.isVerifiedAgent.mockClear();
+    registry.getAgentId.mockClear();
     const again = await jsonBody(await get(bearer(body.sessionToken)));
     expect(again).toMatchObject({ stage: "completed", agentId: 5 });
     expect(again.expiresAt).toBe(body.expiresAt);
-    expect(registry.isVerifiedAgent).not.toHaveBeenCalled();
+    expect(registry.getAgentId).not.toHaveBeenCalled();
   });
 
   it("returns 502 on RPC failure", async () => {
-    registry.isVerifiedAgent.mockRejectedValue(new Error("boom"));
+    registry.getAgentId.mockRejectedValue(new Error("boom"));
     const res = await get(bearer(sessionToken()));
     expect(res.status).toBe(502);
     expect(await jsonBody(res)).toEqual({ error: "RPC error" });
   });
 
   it("cleans NUL-padded credentials and nulls undisclosed fields", async () => {
-    registry.isVerifiedAgent.mockResolvedValue(true);
     registry.getAgentId.mockResolvedValue(5n);
     registry.getAgentCredentials.mockResolvedValue({
       nationality: "FRA",
@@ -595,7 +592,6 @@ describe("GET /api/agent/register/status", () => {
   });
 
   it("still completes, without credentials, when the credentials read fails", async () => {
-    registry.isVerifiedAgent.mockResolvedValue(true);
     registry.getAgentId.mockResolvedValue(5n);
     registry.getAgentCredentials.mockRejectedValue(new Error("rpc down"));
     const res = await get(bearer(sessionToken()));
@@ -607,7 +603,6 @@ describe("GET /api/agent/register/status", () => {
 
   describe("key recovery after expiry", () => {
     it("completes a generated-key session whose scan landed after expiry, with a fresh export window", async () => {
-      registry.isVerifiedAgent.mockResolvedValue(true);
       registry.getAgentId.mockResolvedValue(8n);
       const res = await get(
         bearer(sessionToken({ expiresAt: past(60 * 60_000) })),
@@ -632,28 +627,28 @@ describe("GET /api/agent/register/status", () => {
     it("stays 410 while the agent is not on-chain", async () => {
       const res = await get(bearer(sessionToken({ expiresAt: past() })));
       expect(res.status).toBe(410);
-      expect(registry.isVerifiedAgent).toHaveBeenCalled();
+      expect(registry.getAgentId).toHaveBeenCalled();
     });
 
     it("returns 410 past the 24h grace period, without RPC", async () => {
-      registry.isVerifiedAgent.mockResolvedValue(true);
+      registry.getAgentId.mockResolvedValue(5n);
       const res = await get(
         bearer(sessionToken({ expiresAt: past(24 * 60 * 60_000 + 1000) })),
       );
       expect(res.status).toBe(410);
-      expect(registry.isVerifiedAgent).not.toHaveBeenCalled();
+      expect(registry.getAgentId).not.toHaveBeenCalled();
     });
 
     it.each([
       ["ed25519 sessions (no server-held key)", { agentPrivateKey: undefined }],
       ["expired completed tokens", { stage: "completed", agentId: 3 }],
     ])("does not apply to %s", async (_label, overrides) => {
-      registry.isVerifiedAgent.mockResolvedValue(true);
+      registry.getAgentId.mockResolvedValue(5n);
       const res = await get(
         bearer(sessionToken({ expiresAt: past(), ...overrides })),
       );
       expect(res.status).toBe(410);
-      expect(registry.isVerifiedAgent).not.toHaveBeenCalled();
+      expect(registry.getAgentId).not.toHaveBeenCalled();
     });
   });
 
@@ -940,16 +935,23 @@ describe("GET /api/agent/register/ed25519-check", () => {
   });
 
   it("returns a numeric agentId for registered keys", async () => {
-    registry.isVerifiedAgent.mockResolvedValue(true);
     registry.getAgentId.mockResolvedValue(12n);
     const { pubkey } = ed25519Keypair();
     const body = await jsonBody(await get(pubkey));
     expect(body).toMatchObject({ registered: true, agentId: 12 });
   });
 
+  it("reports unregistered when the agent id has no human proof", async () => {
+    registry.getAgentId.mockResolvedValue(12n);
+    registry.hasHumanProof.mockResolvedValue(false);
+    const body = await jsonBody(await get(ed25519Keypair().pubkey));
+    expect(body).toEqual({ registered: false });
+    expect(registry.hasHumanProof).toHaveBeenCalledWith(12n);
+  });
+
   it("rejects small-order pubkeys and hides RPC errors", async () => {
     expect((await get(SMALL_ORDER_PUBKEY)).status).toBe(400);
-    registry.isVerifiedAgent.mockRejectedValue(new Error("secret rpc url"));
+    registry.getAgentId.mockRejectedValue(new Error("secret rpc url"));
     const res = await get(ed25519Keypair().pubkey);
     expect(res.status).toBe(502);
     expect(await jsonBody(res)).toEqual({ error: "RPC error" });

@@ -104,12 +104,12 @@ Immutable state:
 
 ### Reputation & Validation
 
-| Contract                 | Kind                         | Deployed | Key functions                                                                                            |
-| ------------------------ | ---------------------------- | -------- | -------------------------------------------------------------------------------------------------------- |
-| `SelfReputationRegistry` | ERC-8004 feedback registry   | Yes      | `giveFeedback`, `readFeedback`, `getSummary`; auto `proof-of-human` entry at mint                        |
-| `SelfValidationRegistry` | ERC-8004 validation registry | Yes      | `validationRequest/Response`, `getSummary`, `submitFreshnessValidation`, `getLatestFreshness`            |
-| `SelfReputationSignal`   | View wrapper                 | No       | `getReputationScore` (= provider `verificationStrength()`), `getReputation`                              |
-| `SelfFreshnessChecker`   | View wrapper                 | No       | `validateAgent`, `isValidAgent`, `freshnessThreshold` (default 6,307,200 blocks ≈ 73 days at ~1 s/block) |
+| Contract                 | Kind                         | Deployed | Key functions                                                                                 |
+| ------------------------ | ---------------------------- | -------- | --------------------------------------------------------------------------------------------- |
+| `SelfReputationRegistry` | ERC-8004 feedback registry   | Yes      | `giveFeedback`, `readFeedback`, `getSummary`; auto `proof-of-human` entry at mint             |
+| `SelfValidationRegistry` | ERC-8004 validation registry | Yes      | `validationRequest/Response`, `getSummary`, `submitFreshnessValidation`, `getLatestFreshness` |
+| `SelfReputationSignal`   | View wrapper                 | No       | `getReputationScore` (= provider `verificationStrength()`), `getReputation`                   |
+| `SelfFreshnessChecker`   | View wrapper                 | No       | `validateAgent`, `isValidAgent`, `validateBatch` (fresh = `hasHumanProof && isProofFresh`)    |
 
 Addresses and signatures: [contracts.md](contracts.md).
 

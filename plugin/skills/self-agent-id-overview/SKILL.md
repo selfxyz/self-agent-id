@@ -47,7 +47,7 @@ The `SelfAgentRegistry` contract is the primary ERC-721 identity registry. It is
 | `SelfReputationRegistry` | Yes      | ERC-8004 feedback registry (`giveFeedback`, `getSummary`). The identity registry auto-writes a `proof-of-human` entry at registration.         |
 | `SelfValidationRegistry` | Yes      | ERC-8004 validation registry (`validationRequest/Response`). Self is a built-in validator: `submitFreshnessValidation` records `isProofFresh`. |
 | `SelfReputationSignal`   | No       | View wrapper: `getReputationScore(agentId)` = the provider's `verificationStrength()` (0-100; Self = 100).                                     |
-| `SelfFreshnessChecker`   | No       | View wrapper: `isValidAgent(agentId)` = has proof and registered within 6,307,200 blocks (≈73 days at ~1 s/block).                             |
+| `SelfFreshnessChecker`   | No       | View wrapper: `isValidAgent(agentId)` = `hasHumanProof && isProofFresh` (registry expiry; refresh-aware).                                      |
 
 The two wrappers have no canonical deployment; the same answers come from the registry (`getProofProvider` → `verificationStrength()`, `isProofFresh`).
 
@@ -111,7 +111,7 @@ Human proofs have a limited validity period. Each registration sets `proofExpire
 
 Key functions:
 
-- **`isVerifiedAgent(agentKey)`** — `true` if the key has a human proof. Does NOT check expiry.
+- **`isVerifiedAgent(agentKey)`** — `true` if the key has a human proof. Newer registry implementations also require it to be unexpired (`block.timestamp < proofExpiresAt`); older deployments do not, so keep pairing it with `isProofFresh`.
 - **`isProofFresh(agentId)`** — returns `true` only while `block.timestamp < proofExpiresAt`. Use this for time-sensitive access control.
 - **`hasHumanProof(agentId)`** — returns `true` as long as a proof was ever submitted. Does NOT check expiry.
 - **`proofExpiresAt(agentId)`** — raw expiry timestamp (unix seconds).
