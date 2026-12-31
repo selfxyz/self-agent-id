@@ -32,7 +32,16 @@ function registerWithHumanProof(
 ) external returns (uint256 agentId);
 ```
 
-ERC-8004 standard registration entry point. For Self Protocol, this path is not used directly (Hub V2 uses async callbacks). Other providers implementing synchronous `verifyHumanProof()` can use this path. The `providerData` must contain the agent key in the first 32 bytes.
+ERC-8004 standard registration entry point. For Self Protocol, this path is not used directly (Hub V2 uses async callbacks). Other providers implementing synchronous `verifyHumanProof()` can use this path. The agent key holder must consent to the binding, so `providerData` has this layout:
+
+| Bytes                   | Content                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| `[0, 32)`               | `agentKey` — the agent's EVM address left-padded to 32 bytes (upper 96 bits 0) |
+| `[32, 64)`              | `sigLength` — `uint256` byte length of the consent signature                   |
+| `[64, 64 + sigLength)`  | Consent signature from the agent address (65-byte ECDSA for EOAs, or ERC-1271) |
+| `[64 + sigLength, end)` | Provider-specific data                                                         |
+
+The consent signature is EIP-712 (domain `SelfAgentRegistry`, version `1`, current chain ID, registry address) over `HumanProofAgentConsent(address agent,uint256 nullifier,address proofProvider,address recipient,uint256 nonce)`, where `recipient` is `msg.sender` (the NFT recipient) and `nonce` is `agentNonces(agent)`. The nonce is shared with the advanced (`K`/`W`) challenge flow and is incremented on success. The provider receives the full `providerData` unchanged.
 
 #### verifySelfProof (inherited from SelfVerificationRoot)
 
@@ -513,14 +522,15 @@ Position [2+]: Mode-specific payload
 | `InvalidAction(action)`                 | Unknown action byte in userDefinedData                    |
 | `InvalidUserData()`                     | Malformed or too-short userDefinedData                    |
 | `ProviderNotApproved(provider)`         | Provider not on the whitelist                             |
-| `InvalidAgentSignature()`               | ECDSA signature does not match agent address              |
+| `InvalidAgentSignature()`               | Agent signature not valid for the agent address           |
 | `NotGuardian(agentId)`                  | Caller is not the designated guardian                     |
 | `NotNftOwner(agentId)`                  | Caller does not own the agent NFT                         |
 | `NoGuardianSet(agentId)`                | No guardian exists for this agent                         |
 | `TooManyAgentsForHuman(nullifier, max)` | Sybil limit exceeded                                      |
 | `InvalidConfigIndex(raw)`               | Config byte not in range 0-5 or '0'-'5'                   |
 | `VerificationFailed()`                  | Synchronous provider verification failed                  |
-| `ProviderDataTooShort()`                | Provider data missing agent key (< 32 bytes)              |
+| `ProviderDataTooShort()`                | Provider data shorter than agent key + signature layout   |
+| `AgentKeyNotAddress(agentKey)`          | Agent key is not a left-padded EVM address                |
 | `NotSameHuman()`                        | Nullifier mismatch on revocation                          |
 | `DirectVerificationNotSupported()`      | Called verifyHumanProof on Self provider (use async flow) |
 
